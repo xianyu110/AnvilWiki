@@ -1,16 +1,16 @@
 {
-  "name": "anvilwiki",
-  "version": "2.13.0",
+  "name": "scavland-wiki",
+  "version": "0.1.0",
   "type": "module",
-  "description": "Open-source game wiki site template. Astro + Cloudflare Pages. Free, fast, beginner-friendly.",
+  "description": "Independent Scavland survival guides, weapon references, maps, and mechanics built with Astro.",
   "license": "MIT",
-  "homepage": "https://anvilwiki.pages.dev",
+  "homepage": "https://scavland-wiki.pages.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/PNGTRID/AnvilWiki.git"
+    "url": "https://github.com/xianyu110/AnvilWiki.git"
   },
   "bugs": {
-    "url": "https://github.com/PNGTRID/AnvilWiki/issues"
+    "url": "https://github.com/xianyu110/AnvilWiki/issues"
   },
   "keywords": [
     "astro",
@@ -59,15 +59,15 @@
     "refresh-audit": "tsx scripts/refresh-audit.ts"
   },
   "dependencies": {
-    "@astrojs/mdx": "^4.3.14",
+    "@astrojs/mdx": "^8.0.0",
     "@astrojs/rss": "^4.0.11",
-    "@astrojs/sitemap": "^3.2.1",
-    "astro": "^5.6.1",
-    "astro-icon": "^1.1.5"
+    "@astrojs/sitemap": "^3.7.4",
+    "astro": "^7.2.10",
+    "astro-icon": "^1.2.0"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.4",
-    "@astrojs/tailwind": "^5.1.4",
+    "@astrojs/tailwind": "^6.0.2",
     "@iconify-json/lucide": "^1.2.123",
     "@resvg/resvg-js": "^2.6.2",
     "@tailwindcss/typography": "^0.5.16",

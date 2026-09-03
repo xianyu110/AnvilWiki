@@ -66,7 +66,9 @@ export async function getEntryWithFallback(
   }
 
   // 2. Fall back to English (default locale).
-  if (locale !== defaultLocale) {
+  // Compare as runtime strings so a single-locale build does not narrow this
+  // branch to `never` during Astro's generated-content type checking.
+  if (String(locale) !== String(defaultLocale)) {
     const fallback = await getEntry('wiki', `${defaultLocale}/${category}/${slug}`);
     if (fallback && isPublished(fallback)) {
       return { entry: fallback, servedLocale: defaultLocale, isFallback: true };

@@ -1,11 +1,11 @@
 {
-  "name": "Anvil Quest Wiki",
-  "short_name": "AQ Wiki",
-  "description": "Complete Anvil Quest wiki with boss guides, codes, and tier lists.",
+  "name": "Scavland Wiki",
+  "short_name": "Scavland Wiki",
+  "description": "Independent Scavland wiki with verified survival guides, weapon references, location notes, and mechanics updated after every patch.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",
-  "theme_color": "#f36716",
+  "theme_color": "#7d8f32",
   "icons": [
     {
       "src": "/android-chrome-192x192.png",
