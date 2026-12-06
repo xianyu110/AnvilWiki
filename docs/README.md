@@ -2,13 +2,13 @@
 
 > 全部文档按**角色**和**使用时机**组织。从下面找到你的路径,按顺序读即可。
 
-**先看这个:[站内文档中心](https://anvilwiki.pages.dev/zh/landing/docs)** —— 两本**相互独立**的引导式手册:[学习手册](https://anvilwiki.pages.dev/zh/landing/docs/learn)(零基础向,从选游戏到赚到钱、再到模板化复制、批量铺内页和 SEO 进阶,每步 SOP + 可复制提示词;6 阶段 29 课+3 附录)+ [开发手册](https://anvilwiki.pages.dev/zh/landing/docs/dev)(定制/集成/同步/AI 运营,按需查询),中英双语;本页的仓库文档是配套的查阅式参考。手册 markdown 源码在 [`handbook/`](handbook/) 目录(fork 后保留)。
+**先看这个:[站内文档中心](https://anvil.wiki/zh/landing/docs)** —— 两本**相互独立**的引导式手册:[学习手册](https://anvil.wiki/zh/landing/docs/learn)(零基础向,从选游戏到赚到钱、再到模板化复制、批量铺内页和 SEO 进阶,每步 SOP + 可复制提示词;6 阶段 29 课+3 附录)+ [开发手册](https://anvil.wiki/zh/landing/docs/dev)(定制/集成/同步/AI 运营,按需查询),中英双语;本页的仓库文档是配套的查阅式参考。手册 markdown 源码在 [`handbook/`](handbook/) 目录(fork 后保留)。
 
 ## 快速索引
 
 | 文档 | 一句话 | 读者 |
 |---|---|---|
-| [handbook/](handbook/) | 📚 站内手册源码:学习手册(6 阶段 29 课+3 附录)+ 开发手册(9 课),中英双语 | 🎯 新手从[学习手册](https://anvilwiki.pages.dev/zh/landing/docs/learn)开始 |
+| [handbook/](handbook/) | 📚 站内手册源码:学习手册(6 阶段 29 课+3 附录)+ 开发手册(9 课),中英双语 | 🎯 新手从[学习手册](https://anvil.wiki/zh/landing/docs/learn)开始 |
 | [game-selection.md](game-selection.md) | 做哪个游戏?上线第一天写什么? | 🎯 想建站赚钱的人(从这里开始) |
 | [sourcing.md](sourcing.md) | 去哪挖词:9 个渠道 + 第 7 条判断(意图满足度)+ 选词决策管理表 | 🎯 候选池不够大、想系统挖词的人 |
 | [requirements/](../requirements/) | 建站前内容准备两张表:事实来源表 + 对标参考表(模板) | 🎯 选好游戏、准备让 AI 产页的人 |
@@ -36,13 +36,17 @@
 
 ```
 0. 站内学习手册           ← 引导式主线:选品→建站→AI 产页→部署→变现运营
-                            (https://anvilwiki.pages.dev/zh/landing/docs,含提示词)
+                            (https://anvil.wiki/zh/landing/docs,含提示词)
+   (案例向:官网建站教程线 https://anvil.wiki/zh/landing/tutorials ——兑换码站/
+    优惠码站/教程知识库/AI 一天建站/收录/变现/选品挖词/广告设置/食谱站/Cloudflare 部署十篇,覆盖全部四种站点类型)
 1. game-selection.md      ← 先回答"做哪个游戏",这比建站重要
    └ sourcing.md          ← 候选池不够大时:9 个挖词渠道 + 选词决策管理表
+   (懒人通道:对 AI 说「帮我挖词」——/anvil-find-keywords 自动跑挖候选→快验→打分)
 2. README                 ← fork + 本地跑起来(5 分钟)
 3. apply-template.md      ← 换成你的游戏(或跑 pnpm apply-template)
 4. requirements/ 两张表    ← 产页前备素材:事实来源表 + 对标参考表
    + game-selection.md 首日 10 页 ← 用 AI 直接产页(README「用 AI 直接生成内容」章节)
+   (批量做内页:对 AI 说「按这份关键词清单批量出页」——/anvil-batch-articles 意图归类→清单→统一提示词→全批验收)
 5. deployment.md          ← 部署上线(⚠️ 必读 wrangler.toml 警告);上线 3-7 天做数据复盘
 6. ads.md                 ← 排名稳定了再开广告;AdSense 收款/Adsterra 接入/平台怎么升级(含游戏垂直)
 7. staying-up-to-date.md  ← 上线后回来看:如何跟上游、如何保持新鲜
@@ -61,7 +65,7 @@
 
 ```
 1. AGENTS.md              ← 仓库根目录,自动加载:硬规则 + 对话式产页章节
-2. .agent/skills/         ← 自动发现的 5 个技能(anvil-new-article / batch-articles / update-codes / refresh / adsense-audit)
+2. .agent/skills/         ← 自动发现的 6 个技能(find-keywords / new-article / batch-articles / update-codes / refresh / adsense-audit)
 3. docs/content-format.md ← 需要字段细节时查
 ```
 
@@ -70,7 +74,7 @@
 ```
 1. development.md         ← 开发指导:三层架构、加功能的模式、验证清单、发版流程(必读)
 2. PRD.md 第 3-13 章      ← 架构与每个模块的设计依据
-3. AGENTS.md              ← 工程约束 + Astro 5 踩坑清单(6 条,全是实测)
+3. AGENTS.md              ← 工程约束 + Astro Content Layer 踩坑清单(6 条,5→6→7 迁移全重验)
 4. development.md 的发版流程 ← 改完代码怎么验证、怎么发版
 ```
 
@@ -87,6 +91,7 @@
 ├─ 上线了,数据复盘/看热力图 ─────────→ deployment.md(数据复盘 + Clarity 两节)
 ├─ 什么时候开广告 / 钱怎么收 / 接哪家平台 → ads.md(含游戏垂直网络)
 ├─ 要写/更新文章 ────────────────────→ content-format.md 或直接对 AI 说
+├─ 要接 GSC API 拉搜索数据 ──────────→ 开发手册《AI 运营与 GSC 接入》(handbook/zh/ai-ops.md)
 ├─ 想批量铺内容/开草稿 PR ───────────→ content-pipeline.md
 ├─ 有第二个站了,想统一运营 ─────────→ multi-site.md
 ├─ 上游更新了,要不要合并 ───────────→ staying-up-to-date.md
@@ -105,3 +110,4 @@
 - [yan-labs/yan-skills](https://github.com/yan-labs/yan-skills)(MIT)—— [sourcing.md](sourcing.md) 第四节「判决框架」参考其 game-opportunity 技能;[seo.md](seo.md) 外链验证一节引用其实测结论与提交入口库
 - [yantoumu/adsense-site-auditor-skill](https://github.com/yantoumu/adsense-site-auditor-skill) —— `/anvil-adsense-audit` 技能的审计框架(逐项四态判定 + Blocker 分级 + 完整性门)受其启发,清单为模板特化重写
 - [kennyzir/7deer_skills](https://github.com/kennyzir/7deer_skills)(MIT)—— `anvil-new-article` 的视频源工作流(字幕 → 结构化提取 → 页面草稿)参考其 youtube-content-gen 技能,已按本模板内容层契约(MDX + frontmatter)重写
+- [誓言](https://github.com/lyglzhl)(社区群友,英文署名 Shiyan)—— 2026-09-15 外部代码审查报告:P1 fallback 页 SEO 信号收敛已随 v2.27.0 落地,P2 复杂度治理与类型逃生口收敛进 [roadmap.md](roadmap.md) 候选池

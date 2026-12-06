@@ -16,23 +16,27 @@ import { Icon } from 'astro-icon/components';
 import { render } from 'astro:content';
 import LocaleLayout from '~/components/layout/LocaleLayout.astro';
 import InContentAd from '~/components/ads/InContentAd.astro';
+import MobileAnchorAd from '~/components/ads/MobileAnchorAd.astro';
+import AdsterraSlotPair from '~/components/ads/AdsterraSlotPair.astro';
 import AffiliateSuggestion from '~/components/ads/AffiliateSuggestion.astro';
 import Comments from '~/components/article/Comments.astro';
 import TableOfContents from '~/components/article/TableOfContents.astro';
 import ShareButton from '~/components/article/ShareButton.astro';
 import BossStatCard from '~/components/article/BossStatCard.astro';
 import CodesTable from '~/components/article/CodesTable.astro';
+import ToolCard from '~/components/article/ToolCard.astro';
+import RecipeCard from '~/components/article/RecipeCard.astro';
 import ArticleGallery from '~/components/article/ArticleGallery.astro';
 import BackToTop from '~/components/article/BackToTop.astro';
 import WikiSidebar from '~/components/sidebar/WikiSidebar.astro';
-import { NAVIGATION_CONFIG } from '~/config/navigation';
+import { CONTENT_TYPES, NAVIGATION_CONFIG } from '~/config/navigation';
 import { siteUrl } from '~/config/site';
 import { type Locale } from '~/i18n/routing';
 import { getUi } from '~/i18n/ui';
-import { getRelatedEntries, getEntriesByCategory, isPossiblyOutdated, parseEntryId, slugifyTag, type WikiEntry, type ResolvedEntry } from '~/lib/content';
+import { getRelatedEntries, getEntriesByCategory, isPossiblyOutdated, parseEntryId, slugifyTag, estimateReadMinutes, type WikiEntry, type ResolvedEntry } from '~/lib/content';
 import LazyYouTube from '~/components/video/LazyYouTube.astro';
 import SponsorCard from '~/components/article/SponsorCard.astro';
-import { articleJsonLd, breadcrumbJsonLd, pageTitle, videoObjectJsonLd, imageObjectJsonLd, faqPageJsonLd } from '~/lib/seo';
+import { articleJsonLd, breadcrumbJsonLd, pageTitle, videoObjectJsonLd, imageObjectJsonLd, faqPageJsonLd, recipeJsonLd } from '~/lib/seo';
 import { listPath, detailPath, tagPath, homeUrl } from '~/lib/url';
 import { site } from '~/config/site';
 import { getAuthor } from '~/config/authors';
@@ -53,7 +57,7 @@ const { locale, resolved, alternates = [], availableLocales } = Astro.props;
 const { entry, servedLocale, isFallback } = resolved;
 const ui = getUi(locale);
 const nav = ui.nav as Record<string, string>;
-const shared = ui.shared as unknown as Record<string, any>;
+const shared = ui.shared;
 const overview = (ui.overview as Record<string, { overviewTitle: string }>)[entry.data.category];
 const navItem = NAVIGATION_CONFIG.find((n) => n.key === entry.data.category);
 
@@ -61,6 +65,10 @@ const parsed = parseEntryId(entry.id);
 const slug = parsed?.slug ?? '';
 const category = entry.data.category;
 const categoryLabel = overview?.overviewTitle ?? nav[category] ?? category;
+// Preset-only categories (recipes on the game demo) build no list page — the
+// breadcrumb category crumb renders as plain text there. Forks whose
+// navigation includes the category get the full link.
+const categoryHasList = CONTENT_TYPES.includes(category);
 
 const coverUrl = entry.data.image
   ? `${siteUrl}${entry.data.image.src}`
@@ -75,14 +83,17 @@ const related = await getRelatedEntries(entry, servedLocale, 3);
 // content violates Google's structured-data policy).
 const codesFaqItems =
   entry.data.codes && entry.data.codes.length > 0
-    ? ((shared.codesFaq as Array<{ question: string; answer: string }>) ?? [])
+    ? (shared.codesFaq ?? [])
     : [];
-const codesFaqTitle = shared.codesFaqTitle ?? 'Codes FAQ';
+// Both keys exist in every locale JSON (en + ja; getUi deep-merges en under
+// partial translations), so no hardcoded English fallback — a renamed key
+// must surface, not silently degrade to English.
+const codesFaqTitle = shared.codesFaqTitle;
 // Per-article FAQ (frontmatter `faq`, any page type). Merged with the codes
 // FAQ into ONE FAQPage JSON-LD entity — Google allows one per page.
 const articleFaqItems = (entry.data.faq ?? []) as Array<{ question: string; answer: string }>;
 const faqJsonLdItems = [...codesFaqItems, ...articleFaqItems];
-const faqTitle = shared.faqTitle ?? 'FAQ';
+const faqTitle = shared.faqTitle;
 
 // Videos inlined in the MDX body (via <Video id="..."/>) skip the bottom
 // fallback — the ID appearing in the raw body is the inline marker. Videos
@@ -99,11 +110,8 @@ const outdated = isPossiblyOutdated(category, entry.data.lastModified, entry.dat
 
 // Reading time estimate: ~200 wpm for space-separated languages,
 // ~400 chars/min for CJK (no spaces). Author-facing, purely informational.
-const CJK_LOCALES: readonly string[] = ['ja', 'zh', 'ko'];
-const bodyText = entry.body ?? '';
-const readMinutes = CJK_LOCALES.includes(servedLocale)
-  ? Math.max(1, Math.ceil(bodyText.replace(/\s+/g, '').length / 400))
-  : Math.max(1, Math.ceil(bodyText.trim().split(/\s+/).filter(Boolean).length / 200));
+// Pure function lives in lib/content-utils so the math is unit-testable.
+const readMinutes = estimateReadMinutes(entry.body ?? '', servedLocale);
 
 // Prev/next within the same category (newest-first list → newer = idx-1).
 // Built from the SERVED locale's list so fallback pages (whose entry lives in
@@ -138,8 +146,33 @@ const jsonLd = [
   }),
   // One VideoObject per embedded video — Google Video search eligibility.
   ...(entry.data.videos ?? []).map((videoId: string) =>
-    videoObjectJsonLd({ videoId, title: entry.data.title, uploadDate: entry.data.date }),
+    videoObjectJsonLd({
+      videoId,
+      title: entry.data.title,
+      description: entry.data.description,
+      uploadDate: entry.data.date,
+    }),
   ),
+  // Recipe rich results (recipe-hub preset) — required name/image come from
+  // the article; ISO-shaped times only (see recipeJsonLd).
+  ...(entry.data.recipe
+    ? [
+        recipeJsonLd({
+          name: entry.data.title,
+          description: entry.data.description,
+          image: coverUrl,
+          url: `${siteUrl}${detailPath(category, slug, locale)}`,
+          authorName: entry.data.author,
+          datePublished: entry.data.date,
+          cuisine: entry.data.recipe.cuisine,
+          servings: entry.data.recipe.servings,
+          prepTime: entry.data.recipe.prepTime,
+          cookTime: entry.data.recipe.cookTime,
+          ingredients: entry.data.recipe.ingredients,
+          tools: entry.data.recipe.tools,
+        }),
+      ]
+    : []),
   // One ImageObject per gallery image — Google Images eligibility.
   ...entry.data.gallery.map((g: { image: { src: string }; caption?: string; alt?: string }) =>
     imageObjectJsonLd({ url: `${siteUrl}${g.image.src}`, caption: g.caption, alt: g.alt }),
@@ -150,6 +183,11 @@ const jsonLd = [
 ];
 ---
 
+{/* English-fallback pages (requested locale missing, PR served the
+     default-locale article) render noindex so search engines never see two
+     self-canonical copies of the same content; sitemap exclusion mirrors
+     this in astro.config.ts via fallbackDetailPaths. Translation landing
+     flips isFallback to false and re-admits the page automatically. */}
 <LocaleLayout
   locale={locale}
   title={pageTitle(entry.data.title)}
@@ -159,7 +197,7 @@ const jsonLd = [
   availableLocales={availableLocales}
   article={true}
   jsonLd={jsonLd}
-  noindex={entry.data.noindex}
+  noindex={entry.data.noindex || isFallback}
   ogImageWidth={entry.data.image?.width}
   ogImageHeight={entry.data.image?.height}
   articlePublished={entry.data.date}
@@ -174,10 +212,19 @@ const jsonLd = [
   <div class="flex gap-8">
     <article class="mx-auto min-w-0 max-w-3xl flex-1">
     {/* Breadcrumb */}
+    {/* Breadcrumb — preset-only categories (e.g. recipes on the game demo)
+        have no list page: fall back to home for the category crumb. The
+        breadcrumbJsonLd above keeps the list URL for a recipe-hub fork,
+        where the list page does build. */}
     <nav class="text-sm text-muted-foreground" aria-label={shared.breadcrumbAria ?? 'Breadcrumb'}>
       <a href={homeUrl(locale)} class="hover:text-nav">{nav.home}</a>
-      <span class="mx-1">/</span>
-      <a href={listPath(category, locale)} class="hover:text-nav">{categoryLabel}</a>
+      {categoryHasList ? (
+        <span class="mx-1">/</span>
+        <a href={listPath(category, locale)} class="hover:text-nav">{categoryLabel}</a>
+      ) : (
+        <span class="mx-1">/</span>
+        <span>{categoryLabel}</span>
+      )}
     </nav>
 
     {/* Header */}
@@ -237,13 +284,13 @@ const jsonLd = [
           <Icon name="lucide:clock" class="h-3.5 w-3.5" />
           {readMinutes} {shared.minuteRead}
         </span>
-        <span class="w-full sm:ml-auto sm:w-auto">
+        <span class="ml-auto">
           <ShareButton
             title={entry.data.title}
             labels={{
-              share: (shared.share as string) ?? 'Share',
-              copyLink: (shared.copyLink as string) ?? 'Copy link',
-              copied: (shared.copied as string) ?? 'Copied!',
+              share: shared.share ?? 'Share',
+              copyLink: shared.copyLink ?? 'Copy link',
+              copied: shared.copied ?? 'Copied!',
             }}
           />
         </span>
@@ -290,16 +337,22 @@ const jsonLd = [
     {entry.data.boss && (
       <BossStatCard
         boss={entry.data.boss}
-        labels={(shared.bossCard as Record<string, string>) ?? {}}
+        labels={shared.bossCard ?? {}}
       />
     )}
+
+    {/* Tool card — coupon-hub items pages (optional `tool` frontmatter, boss-pattern) */}
+    {entry.data.tool && <ToolCard tool={entry.data.tool} visitLabel={shared.visitSite} />}
+
+    {/* Recipe card — recipe-hub pages (optional `recipe` frontmatter, boss-pattern) */}
+    {entry.data.recipe && <RecipeCard recipe={entry.data.recipe} labels={shared.recipeCard ?? {}} />}
 
     {/* Structured codes table — Active (copy blocks) / Expired (long-tail table) */}
     {entry.data.codes && entry.data.codes.length > 0 && (
       <CodesTable
         codes={entry.data.codes}
         copiedText={shared.copied}
-        labels={(shared.codesTable as Record<string, string>) ?? { active: 'Active Codes', expired: 'Expired Codes', reward: 'Reward', expires: 'Expires' }}
+        labels={shared.codesTable ?? { active: 'Active Codes', expired: 'Expired Codes', reward: 'Reward', expires: 'Expires' }}
       />
     )}
 
@@ -373,7 +426,7 @@ const jsonLd = [
     )}
 
     {/* Gallery — thumbnail grid + native dialog lightbox (renders nothing when empty) */}
-    <ArticleGallery items={entry.data.gallery} heading={shared.gallery} labels={(shared.galleryLabels as Record<string, string>) ?? {}} />
+    <ArticleGallery items={entry.data.gallery} heading={shared.gallery} labels={shared.galleryLabels ?? {}} />
 
     {/* Tags */}
     {
@@ -394,7 +447,9 @@ const jsonLd = [
 
     {/* In-content ad before related articles */}
     <InContentAd />
-
+    {/* Adsterra pair: 728×90 here, responsive native after the Related
+        section (end-of-content position) — same DOM order as before. */}
+    <AdsterraSlotPair>
     {/* Related */}
     {
       related.length > 0 && (
@@ -416,6 +471,7 @@ const jsonLd = [
         </section>
       )
     }
+    </AdsterraSlotPair>
     {/* Prev / Next within the same category */}
     {(olderEntry || newerEntry) && (
       <nav class="mt-10 grid gap-3 sm:grid-cols-2" aria-label={shared.paginationAria ?? 'Article pagination'}>
@@ -466,6 +522,10 @@ const jsonLd = [
 
     {/* Affiliate suggestions — config empty = component renders nothing (v2.0) */}
     <AffiliateSuggestion locale={locale} category={entry.data.category} />
+
+    {/* Adsterra 320×50 bottom anchor — mobile only, dismissible, consent-gated;
+        env empty = renders nothing (zero-ad fork contract). */}
+    <MobileAnchorAd />
   </article>
     {/* Desktop TOC — sticky, between article and sidebar */}
     <div class="hidden w-56 shrink-0 lg:block xl:w-64">

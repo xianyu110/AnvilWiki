@@ -8,11 +8,11 @@ import { NAVIGATION_CONFIG } from '~/config/navigation';
 import { site } from '~/config/site';
 import { type Locale, defaultLocale, locales, LOCALE_LABELS } from '~/i18n/routing';
 import { getUi } from '~/i18n/ui';
-import { localizePath } from '~/lib/url';
+import { homeUrl, localizePath } from '~/lib/url';
 import ThemeToggle from './ThemeToggle.astro';
 import LanguageSwitcher from './LanguageSwitcher.astro';
 import SearchButton from './SearchButton.astro';
-import { landingLinkEnabled } from '~/config/project';
+import { landingLink, landingLinkEnabled, zhLandingLink } from '~/config/project';
 
 interface Props {
   locale: Locale;
@@ -35,17 +35,25 @@ const headerLocales = availableLocales ?? locales;
 const localePrefixRe = new RegExp(`^/(${locales.filter((l) => l !== defaultLocale).join('|')})(?=/|$)`);
 
 const samePagePathFor = (loc: Locale) => {
-  // Strip existing locale prefix, then prepend the new one.
+  // Strip existing locale prefix, then prepend the new one. Homepages go
+  // through homeUrl — in demo builds the English home lives at /demo/ and
+  // the root `/` is a redirect gateway, so switching FROM /demo/ must map to
+  // the locale's real homepage (homeUrl('ja') = '/ja/'), never a localized
+  // '/ja/demo/' (no such route). In forks landingLinkEnabled is false, so
+  // isHome only matches the plain '/' and the result stays byte-equal to the
+  // old localizePath('/', loc).
   const stripped = currentPath.replace(localePrefixRe, '') || '/';
-  return localizePath(stripped, loc);
+  const isHome = stripped === '/' || (landingLinkEnabled && stripped === '/demo/');
+  return isHome ? homeUrl(loc) : localizePath(stripped, loc);
 };
 ---
 
 <header class="sticky top-0 z-40 w-full border-b border-border bg-background/80 backdrop-blur">
   <div class="mx-auto flex h-14 max-w-7xl items-center gap-4 px-4">
-    {/* Logo */}
+    {/* Logo — homeUrl keeps demo builds pointing at /demo/ (the root is the
+        storefront gateway); forks get '/' exactly as before. */}
     <a
-      href={localizePath('/', locale)}
+      href={homeUrl(locale)}
       class="flex items-center gap-2 font-bold text-foreground"
       aria-label={site.name}
     >
@@ -83,12 +91,13 @@ const samePagePathFor = (loc: Locale) => {
     <div class="ml-auto flex items-center gap-1">
       {landingLinkEnabled && (
         <a
-          href="/landing/"
-          class="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-nav"
-          aria-label="About the AnvilWiki template"
-          title="About the AnvilWiki template"
+          href={landingLink.href}
+          class="inline-flex h-9 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition hover:bg-muted hover:text-nav"
+          aria-label={landingLink.ariaLabel}
+          title={landingLink.ariaLabel}
         >
-          <Icon name="lucide:hammer" class="h-5 w-5" />
+          <Icon name="lucide:hammer" class="h-5 w-5 shrink-0" />
+          <span class="hidden whitespace-nowrap lg:inline">{landingLink.label}</span>
         </a>
       )}
       <SearchButton locale={locale} />
@@ -141,14 +150,22 @@ const samePagePathFor = (loc: Locale) => {
                 </a>
               ))
             }
+            {landingLinkEnabled && (
+              <a
+                href={zhLandingLink.href}
+                class="block border-t border-border px-3 py-2 text-sm text-muted-foreground transition hover:bg-muted hover:text-nav"
+              >
+                {zhLandingLink.label}
+              </a>
+            )}
           </div>
           {landingLinkEnabled && (
             <a
-              href="/landing/"
+              href={landingLink.href}
               class="mt-1 flex items-center gap-2 border-t border-border px-3 py-2 text-sm text-muted-foreground transition hover:bg-muted hover:text-nav"
             >
               <Icon name="lucide:hammer" class="h-4 w-4" />
-              <span>AnvilWiki Template</span>
+              <span>{landingLink.label}</span>
             </a>
           )}
         </div>
@@ -156,14 +173,3 @@ const samePagePathFor = (loc: Locale) => {
     </div>
   </div>
 </header>
-
-<script>
-  // Mobile menu search entry → open the shared search dialog (SearchButton).
-  document.querySelectorAll('[data-open-search]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      (document.getElementById('search-trigger') as HTMLButtonElement | null)?.click();
-      // Close the mobile menu afterwards.
-      document.querySelectorAll('details[open]').forEach((d) => (d as HTMLDetailsElement).open = false);
-    });
-  });
-</script>
