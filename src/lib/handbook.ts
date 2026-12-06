@@ -28,6 +28,8 @@ export interface HandbookEntry {
     icon: string;
     /** Stage label (learn manual's six stages); absent = render flat. */
     stage?: string;
+    /** Nav label override; absent = derived from title (see shortTitle). */
+    shortTitle?: string;
     tldr?: string;
     updated?: Date;
   };
@@ -53,8 +55,16 @@ export function parseHandbookId(id: string): ParsedHandbookId | null {
   return { locale, slug };
 }
 
-/** Full title → short nav label: text before the first colon; "附录 A · X" → X. */
-export function shortTitle(title: string): string {
+/**
+ * Full title → short nav label: text before the first colon; "附录 A · X" → X.
+ * A non-empty frontmatter `shortTitle` override wins over the derivation —
+ * the colon rule can't surface a keyword (e.g. GSC) that only appears in the
+ * title's tail half, and the nav label is the only table of contents many
+ * readers ever scan.
+ */
+export function shortTitle(title: string, override?: string): string {
+  const trimmed = override?.trim();
+  if (trimmed) return trimmed;
   const ascii = title.indexOf(':');
   const full = title.indexOf('：');
   const colon = ascii !== -1 && (full === -1 || ascii < full) ? ascii : full;
@@ -77,6 +87,28 @@ export function sortChapters<T extends ChapterLike>(chapters: T[]): T[] {
 /** Filter + sort chapters of one locale, ready for hub lists and prev/next. */
 export function chaptersForLocale<T extends ChapterLike>(chapters: T[], locale: HandbookLocale): T[] {
   return sortChapters(chapters.filter((c) => parseHandbookId(c.id)?.locale === locale));
+}
+
+/**
+ * Flatten an order-sorted chapter list into render rows for the manual list
+ * page: a stage header whenever a chapter's `stage` label differs from the
+ * immediately preceding chapter's (chapters without a stage render flat —
+ * dev manual). Compare against the previous chapter instead of tracking the
+ * last seen label, so a stage that resumes after an unstaged chapter keeps
+ * its header.
+ */
+export type ManualListRow<T> = { type: 'stage'; label: string } | { type: 'chapter'; chapter: T };
+
+export function manualListRows<T extends { data: { stage?: string } }>(items: T[]): ManualListRow<T>[] {
+  const rows: ManualListRow<T>[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const stage = items[i].data.stage;
+    if (stage && stage !== items[i - 1]?.data.stage) {
+      rows.push({ type: 'stage', label: stage });
+    }
+    rows.push({ type: 'chapter', chapter: items[i] });
+  }
+  return rows;
 }
 
 /**

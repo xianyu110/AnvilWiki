@@ -59,34 +59,50 @@ export interface SiteConfig {
   ogImageHeight: number;
   /** Default author name for articles without an explicit `author` in frontmatter (E-E-A-T signal). */
   defaultAuthor?: string;
+  /**
+   * Build-time site-type signal, written by apply-template for the non-default
+   * presets only ('coupon-hub' | 'tutorial-hub'). Game-wiki forks carry NO
+   * line at all (absent = game-wiki), keeping the zero-breaking output
+   * byte-identical. Read by presentation-layer variants — e.g. the coupon
+   * deals overview on the codes list page.
+   */
+  siteType?: 'coupon-hub' | 'tutorial-hub';
 }
 
 export const site: SiteConfig = {
-  name: 'Scavland Wiki',
-  shortName: 'Scavland',
-  description: 'Independent Scavland wiki with verified survival guides, weapon references, location notes, and mechanics updated after every patch.',
-  domain: 'scavland-wiki.pages.dev',
-  tagline: 'Survive Zalesye. Rebuild your reputation.',
-  legalNotice: 'Scavland Wiki is a fan-made community site. Not affiliated with or endorsed by NoShadow.',
-  // Set a real address if you run no social channels — the contact page
-  // renders it as a mailto link.
+  name: 'Anvil Quest Wiki',
+  shortName: 'AQ Wiki',
+  description:
+    'Complete Anvil Quest wiki with boss guides, tier lists, codes, item locations, and beginner tips. Every guide carries a last-verified date.',
+  domain: 'anvil.wiki',
+  tagline: 'Your forge for everything Anvil Quest',
+  legalNotice:
+    'Anvil Quest Wiki is a fan-made community site. Not affiliated with or endorsed by the game developer.',
+  // 👉 APPLY TEMPLATE: set a real address if you run no social channels —
+  // the contact page renders it as a mailto link.
   contactEmail: '',
   social: {
-    official: 'https://store.steampowered.com/app/3373500/Scavland/',
+    official: 'https://example.com/anvil-quest',
+    discord: 'https://discord.gg/example',
+    youtube: 'https://youtube.com/@example',
+    twitter: 'https://twitter.com/example',
+    reddit: 'https://reddit.com/r/anvilquest',
   },
-  sameAs: ['https://store.steampowered.com/app/3373500/Scavland/'],
+  // 👉 APPLY TEMPLATE: point these at the game's real canonical pages.
+  sameAs: [
+    'https://example.com/anvil-quest',
+    'https://en.wikipedia.org/wiki/Anvil_Quest',
+  ],
   game: {
-    name: 'Scavland',
-    platform: 'Steam',
-    developer: 'NoShadow',
-    genre: 'Open-world survival RPG',
-    releaseDate: '2026-09-04',
+    name: 'Anvil Quest',
+    platform: 'Roblox',
+    developer: 'Forge Studios',
+    genre: 'Fantasy RPG',
+    releaseDate: '2026-01-15',
   },
-  // og:image dims of the SHIPPED hero.webp — if you replace public/images/hero.webp,
-  // update these in src/config/site.ts to match (wrong dims mis-crop share cards).
+  // hero.webp is 1200×630 (the recommended OG share aspect ratio).
   ogImageWidth: 1200,
   ogImageHeight: 630,
-  defaultAuthor: 'Scavland Wiki Editorial Team',
 };
 
 /** Absolute site URL (no trailing slash). Falls back to the Astro `site` config. */
@@ -94,3 +110,6 @@ export const siteUrl: string = (process.env.SITE_URL || `https://${site.domain}`
   /\/$/,
   '',
 );
+
+/** Resolved site type — an absent `siteType` line means the default game wiki. */
+export const siteType: 'game-wiki' | 'coupon-hub' | 'tutorial-hub' = site.siteType ?? 'game-wiki';

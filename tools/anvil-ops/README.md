@@ -2,7 +2,7 @@
 
 Ops toolkit for [AnvilWiki](https://github.com/PNGTRID/AnvilWiki) fork sites. Run from your fork's repo root.
 
-> Status: 1.0.1 on npm. Commands: `doctor`, `metrics`, `audit`, `insights`, `submit`, `sites` (multi-site registry), `mcp` (stdio MCP server). Works with or without wrangler.toml (falls back to `.env` SITE_URL / PUBLIC_CF_BEACON_TOKEN).
+> Status: 1.0.6 on npm. Commands: `doctor`, `metrics`, `audit`, `insights`, `submit`, `sites` (multi-site registry), `mcp` (stdio MCP server). Works with or without wrangler.toml (falls back to `.env` SITE_URL / PUBLIC_CF_BEACON_TOKEN).
 
 ## Usage
 
@@ -14,6 +14,13 @@ npx anvilwiki-ops insights
 npx anvilwiki-ops submit --title "add emberfang guide"   # validate -> branch -> push -> PR
 npx anvilwiki-ops metrics --import-aio ~/Downloads/aio.csv   # GSC AI-report CSV -> table
 ```
+
+## Submit safety rails
+
+`submit` validates first (check-content + non-strict check-i18n + a full build), then branches and opens a PR — it never pushes main. Two rails run inside every submit:
+
+- **Private-key safety net** — staged files are screened three ways before anything commits: filename patterns mirror the repo's `.gitignore` secret rules, every staged file's first 64 KB is scanned for key-like content (so a key pasted into a `.md` draft is caught too, not just `.json` files), and staged paths are compared against the `.env` `GSC_SERVICE_ACCOUNT_JSON` path. The staged listing runs `git -c core.quotePath=false ... -z`, so non-ASCII filenames (e.g. `谷歌密钥.json`) are screened under their real names instead of git's C-quoted escapes — quoting them would silently bypass all three screens.
+- **Cross-process lock** — concurrent `submit` runs against the same site are serialized: the lock is keyed by the site's realpath in the OS temp dir, and a lock left behind by a dead process is reclaimed via owner-pid liveness — or stolen automatically once it has been held for over 30 minutes, because the OS can recycle a dead submit's pid onto an unrelated process and liveness alone would then deadlock forever. Covers the CLI, the MCP server, and offload workers.
 
 ## Multi-site management
 
@@ -81,6 +88,8 @@ Tools: `doctor`, `metrics`, `audit`, `insights`, `submit_pr` (markdown output, a
 Empty values disable the feature (no error). Run `anvil-ops doctor` for guided setup checks.
 
 ## GSC setup (5 minutes)
+
+> The same walkthrough lives in the template's dev handbook, with more hand-holding and the "why" behind the Group relay: [Run Ops with AI (handbook lesson)](https://github.com/PNGTRID/AnvilWiki/blob/main/docs/handbook/en/ai-ops.md).
 
 1. Google Cloud Console → new project → enable **Search Console API**.
 2. IAM → Service Accounts → create → Keys → add JSON key. Keep this file: it is the robot's credential. The `...gserviceaccount.com` address is **not** a real mailbox (no password, no login) — just Google's robot ID format.

@@ -8,7 +8,7 @@
 import { siteUrl } from '~/config/site';
 import { site } from '~/config/site';
 import { defaultLocale, type Locale } from '~/i18n/routing';
-import { detailPath, listPath } from './url';
+import { detailPath, homeUrl, listPath } from './url';
 
 /** Organization JSON-LD — injected globally in BaseLayout. */
 export function organizationJsonLd() {
@@ -117,7 +117,7 @@ export function breadcrumbJsonLd(opts: {
         '@type': 'ListItem',
         position: 1,
         name: homeLabel,
-        item: `${siteUrl}${locale === defaultLocale ? '' : `/${locale}`}`,
+        item: `${siteUrl}${homeUrl(locale)}`,
       },
       {
         '@type': 'ListItem',
@@ -159,7 +159,7 @@ export function simpleBreadcrumbJsonLd(opts: {
         '@type': 'ListItem',
         position: 1,
         name: homeLabel,
-        item: `${siteUrl}${locale === defaultLocale ? '' : `/${locale}`}`,
+        item: `${siteUrl}${homeUrl(locale)}`,
       },
       {
         '@type': 'ListItem',
@@ -243,19 +243,24 @@ export function imageObjectJsonLd(opts: { url: string; caption?: string; alt?: s
 
 /**
  * VideoObject JSON-LD — one per embedded YouTube video on an article page.
- * Eligible for Google Video search results. `uploadDate` is required by
- * Google; the article's publish date is the best available signal.
+ * Eligible for Google Video search results. Google's required fields are
+ * name/description/thumbnailUrl/uploadDate — omitting description makes GSC
+ * flag the page's video rich result (production report 2026-09-18). The
+ * videos frontmatter is a bare ID list with no per-video metadata, so the
+ * article's own description/publish date are the best available signals.
  */
 export function videoObjectJsonLd(opts: {
   videoId: string;
   title: string;
+  description: string;
   uploadDate: Date;
 }) {
-  const { videoId, title, uploadDate } = opts;
+  const { videoId, title, description, uploadDate } = opts;
   return {
     '@context': 'https://schema.org',
     '@type': 'VideoObject',
     name: title,
+    description,
     thumbnailUrl: [`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`],
     uploadDate: uploadDate.toISOString(),
     embedUrl: `https://www.youtube.com/embed/${videoId}`,
@@ -290,5 +295,49 @@ export function videoGameJsonLd() {
     gamePlatform: site.game.platform,
     publisher: { '@type': 'Organization', name: site.game.developer },
     ...(site.game.releaseDate ? { datePublished: site.game.releaseDate } : {}),
+  };
+}
+
+/**
+ * Recipe JSON-LD — Google recipe rich-results eligibility for recipe-hub
+ * pages. `name` + `image` are Google's required fields; times are emitted
+ * only when ISO 8601-shaped (PT30M) — plain display strings stay off the
+ * machine-readable layer instead of producing an invalid duration. Recipe
+ * instructions live in the visible body prose (Google marks them
+ * recommended, not required); add structured steps only if a preset fork
+ * later wants the extra rich-result real estate.
+ */
+export function recipeJsonLd(opts: {
+  name: string;
+  description: string;
+  image: string;
+  url: string;
+  authorName?: string;
+  datePublished?: Date;
+  cuisine?: string;
+  servings: string;
+  prepTime?: string;
+  cookTime?: string;
+  ingredients: string[];
+  tools: string[];
+}) {
+  const isIsoDuration = (v: string | undefined) => /^PT[0-9]/.test(v ?? '');
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'Recipe',
+    name: opts.name,
+    description: opts.description,
+    image: opts.image,
+    url: opts.url,
+    ...(opts.authorName ? { author: { '@type': 'Person', name: opts.authorName } } : {}),
+    ...(opts.datePublished ? { datePublished: opts.datePublished.toISOString() } : {}),
+    ...(opts.cuisine ? { recipeCuisine: opts.cuisine } : {}),
+    recipeYield: opts.servings,
+    ...(isIsoDuration(opts.prepTime) ? { prepTime: opts.prepTime } : {}),
+    ...(isIsoDuration(opts.cookTime) ? { cookTime: opts.cookTime } : {}),
+    recipeIngredient: opts.ingredients,
+    ...(opts.tools.length > 0
+      ? { tool: opts.tools.map((t) => ({ '@type': 'HowToTool', name: t })) }
+      : {}),
   };
 }

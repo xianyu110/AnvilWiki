@@ -1,11 +1,12 @@
 ---
-title: "Put an AI on Ops Duty: anvilwiki-ops and MCP"
-description: "One npx line arms your AI assistant with the ops loop: doctor, metrics, insights, PR-gated publishing — the merge button stays yours."
+title: "Run Ops with AI: GSC setup, metrics & MCP"
+description: "GSC API setup in five minutes (Google Group relay), CF token into .env, then doctor, metrics and evidence-ranked insights — with MCP, every write lands as a PR."
 manual: dev
 order: 7
 icon: lucide:bot
+shortTitle: "AI ops & GSC setup"
 tldr: "anvilwiki-ops (npm package, runs via npx) hands the weekly ops loop to AI: doctor checks what's missing in one pass; once a GSC service account (authorized through a Google Group) and a CF token sit in .env, metrics pulls 28 days of real data and insights ranks evidence-backed actions; with MCP registered you just talk — five tools (doctor/metrics/audit/insights/submit_pr), and every write goes verify → branch → PR with the merge button staying yours."
-updated: 2026-09-02
+updated: 2026-09-30
 ---
 
 ## Where you are, and what this lesson solves
@@ -22,10 +23,10 @@ From the repo root:
 npx anvilwiki-ops doctor
 ```
 
-**You'll see**: one item per line — `site-config` (SITE_URL read from wrangler.toml), `gh` (GitHub CLI present), `gsc-config` / `cf-config` (credentials configured). Missing items aren't failures — just "metrics will run in degraded mode".
+**You'll see**: one item per line — `site-config` (SITE_URL read from wrangler.toml), `gh` (GitHub CLI present), `gsc-config` / `cf-config` (credentials configured). Missing items aren't failures — just "metrics will run in degraded mode" plus a link to the setup guide.
 **Check**: it ends `All checks passed.`, or you know exactly what's missing and accept it.
 
-## Step 2: connect two data sources (GSC 5 minutes, CF 2 minutes)
+## Step 2: GSC API setup (5 minutes) + CF Web Analytics (2 minutes)
 
 GSC provides search queries and rankings; Cloudflare Web Analytics (already instrumented by the template) provides visits.
 
@@ -37,6 +38,8 @@ GSC provides search queries and rankings; Cloudflare Web Analytics (already inst
 2. **Create the forwarding Group (mandatory, don't skip)**: GSC's "add user" only accepts real accounts — a raw robot ID reads as "invalid email". Fix: create a Google Group at groups.google.com → allow external members → add members by **pasting the robot ID** (the `client_email` string in the key JSON) — never "invite", robots don't click links
 3. **Authorize**: Search Console → Settings → Users and permissions → add user → enter the **group email** (not the robot ID!) → permission "Restricted". New groups may take minutes to hours to activate; "unspecified error" means wait and retry
 4. **Configure the key path**: repo-root `.env` (gitignored) gets `GSC_SERVICE_ACCOUNT_JSON=path-to-key-file`
+
+Keep the key file itself **outside** the repository (e.g. `~/.keys/anvilwiki-gsc.json`) — never commit it: anvil-ops refuses submits that stage key-like files, but a directory outside the repo is the only safe home.
 
 **CF (one-time)**: Cloudflare console → My Profile → API Tokens → create, permission **Account → Analytics → Read**; `.env` adds `CF_API_TOKEN=token` and `CF_ACCOUNT_ID=account-id`.
 
@@ -82,7 +85,7 @@ Writes have exactly one path: **validate (check-content + check-i18n + full buil
 - `gh CLI not found`: install the GitHub CLI (submit needs it): https://cli.github.com/
 - `No site config found`: your repo deleted wrangler.toml (the launch lesson's recommendation) — add `SITE_URL=https://your-domain` to `.env`. **Never** rebuild wrangler.toml for this: its return kills every dashboard-configured variable.
 - `No uncommitted changes to submit`: the worktree is clean — have AI produce something first.
-- Package not found with `npx anvilwiki-ops`: needs 0.1.0+ (shipped with template v1.15; v2.0 carries 1.0.0 with multi-site + AI referrals).
+- Package not found with `npx anvilwiki-ops`: needs 0.1.0+ (shipped with template v1.15; the current line is 1.0.6 — multi-site + AI referrals landed in 1.0.0, the submit private-key safety net and cross-process lock in 1.0.3/1.0.4, pid-recycle lock recovery in 1.0.5, insights offloaded to a worker channel in 1.0.6).
 
 ## ✅ Acceptance (all must hold)
 

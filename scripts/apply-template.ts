@@ -19,7 +19,15 @@
  *   pnpm apply-template --keep-landing      keep the project landing page (/landing).
  *   pnpm apply-template --answers answers.json  non-interactive: JSON array of
  *                               raw answers, one per prompt in order ("" = enter
- *                               = default). For CI and scripted runs.
+ *                               = default). For CI and scripted runs. The site
+ *                               type question is APPENDED last-but-one: 18-entry
+ *                               files (pre-site-type) still work and default to
+ *                               game-wiki; 19 entries answer it ("1"-"3").
+ *   pnpm apply-template --lang zh          force the CLI UI language (en|zh).
+ *                               Interactive TTY runs are asked instead (enter =
+ *                               the LANG-derived default); --answers/piped/CI
+ *                               runs never ask and default to English, so the
+ *                               answer positional order stays stable.
  *
  * What this does NOT do (left for the user, see docs/apply-template.md):
  *   - Homepage modules (home.hero / start / explore / faq in locales)
@@ -33,21 +41,56 @@
  */
 
 import * as fs from 'node:fs';
+import { todayIso } from './lib/today';
+import { hexToHsl as hexToHslPure, hslToHex, parseBrandHsl } from '~/lib/covers';
 import * as path from 'node:path';
 import { createLinePrompt, type LinePrompt } from './lib/prompt';
+import { containsControlChar } from './lib/delimited';
+import { walkDirs, walkFiles } from './lib/walk';
+import { ensureIndexNowKey, INDEXNOW_KEY_PATH } from './lib/indexnow';
+import { writeAtomic } from './lib/atomic';
 import {
   DEMO_ARTICLE_IMAGES,
   DEMO_COVERS,
+  DEMO_GAME_NAMES,
   DEMO_GALLERY_IMAGES,
   DEMO_LOCALES,
   DEMO_PUBLIC_FILES,
+  isDemoPublicFileContent,
+  buildLocaleLabels,
+  buildScaffoldDescription,
+  buildUiImports,
+  buildUiMessagesEntries,
+  classifyWikiArticles,
+  coverNamesReferenced,
   isDemoLocaleContent,
+  isDemoSiteTsIdentity,
+  isLocaleCode,
+  parseSiteTsIdentity,
+  rerunPromptDefaults,
   rewriteLocaleJson,
   rewriteSiteTs as rewriteSiteTsBlock,
   rewriteWranglerVars,
   slugify,
+  stripDemoAuthors,
+  tsEscape,
+  UI_IMPORT_BLOCK_RE,
+  UI_MESSAGES_BLOCK_RE,
   type SkinInput,
 } from './lib/apply-rewrites';
+import {
+  APPLY_TEMPLATE_STRINGS,
+  envDefaultLang,
+  langFromFlag,
+  type CliLang,
+  type CliStrings,
+} from './lib/apply-template-i18n';
+import {
+  LEGACY_ANSWER_COUNT,
+  SITE_PRESETS,
+  siteTypeFromAnswer,
+  type PresetId,
+} from './lib/site-presets';
 
 const ROOT = process.cwd();
 const ARGS = process.argv.slice(2);
@@ -55,16 +98,44 @@ const DRY_RUN = ARGS.includes('--dry-run') || ARGS.includes('-n');
 const KEEP_CONTENT = ARGS.includes('--no-clear-content');
 const KEEP_LANDING = ARGS.includes('--keep-landing');
 
+// CLI UI language. `--lang` forces it; otherwise an interactive TTY is asked
+// (askLanguage below) and every non-interactive channel (--answers, pipes,
+// CI) silently defaults to English so scripted answer order and the E2E's
+// pinned output markers stay byte-stable. T is set in main() once resolved;
+// until then it points at the English table for the pre-resolution paths.
+const LANG_FLAG = langFromFlag(ARGS);
+let T: CliStrings = APPLY_TEMPLATE_STRINGS.en;
+
 // --answers <file> (or --answers=<file>): non-interactive mode for CI and
 // scripted runs. The file is a JSON array of raw answers, one per prompt, in
 // the exact order the CLI asks them ("" = press enter, i.e. the default).
 // Walks the SAME ask/askBool code path — only the answer source changes.
+// Parsed inside main() (loadScriptedAnswers), not at module load: a missing
+// or malformed file must surface as the CLI's friendly ❌ + guidance instead
+// of an unhandled top-level stack trace.
 const answersIdx = ARGS.indexOf('--answers');
 const ANSWERS_FILE =
   answersIdx >= 0 ? ARGS[answersIdx + 1] : ARGS.find((a) => a.startsWith('--answers='))?.split('=').slice(1).join('=');
 let scripted: string[] | null = null;
-if (ANSWERS_FILE) {
-  const parsed: unknown = JSON.parse(fs.readFileSync(path.resolve(ROOT, ANSWERS_FILE), 'utf8'));
+
+/**
+ * Load the --answers file into the module-level `scripted` queue. Called at
+ * the very start of main(), before any prompt or file write.
+ */
+function loadScriptedAnswers(): void {
+  if (!ANSWERS_FILE) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(path.resolve(ROOT, ANSWERS_FILE), 'utf8'));
+  } catch (err) {
+    console.error(
+      `❌ Could not read the --answers file "${ANSWERS_FILE}": ${err instanceof Error ? err.message : err}`,
+    );
+    console.error(
+      '   Expected a JSON file holding an ARRAY OF STRINGS — one entry per prompt, in order ("" = press enter).',
+    );
+    process.exit(1);
+  }
   if (!Array.isArray(parsed) || parsed.some((a) => typeof a !== 'string')) {
     console.error('❌ --answers file must be a JSON array of strings (one per prompt, in order).');
     process.exit(1);
@@ -101,69 +172,47 @@ function warnOnLeftoverAnswers(): void {
 
 const REL = (p: string) => path.relative(ROOT, p);
 const read = (p: string) => fs.readFileSync(path.resolve(ROOT, p), 'utf8');
+
+// Atomic write (same-directory temp + rename) lives in lib/atomic.ts, shared
+// with new-locale.ts — killed processes leave a .tmp breadcrumb, never a
+// truncated config file.
+
 const write = (p: string, content: string) => {
   if (DRY_RUN) {
-    console.log(`   ${dim('~')} would write ${REL(p)}`);
+    console.log(`   ${dim('~')} ${T.writePlanned} ${REL(p)}`);
     return;
   }
-  fs.writeFileSync(path.resolve(ROOT, p), content, 'utf8');
+  writeAtomic(p, content);
 };
 
-/** Convert #rrggbb → "H S% L%" (space-separated, no hsl() wrapper, as globals.css expects). */
+/** #rgb/#rrggbb → HSL with the CLI's friendly validation over the shared lib helper. */
 function hexToHsl(hex: string): { h: number; s: number; l: number } {
-  const m = hex.replace('#', '').match(/^([0-9a-f]{6}|[0-9a-f]{3})$/i);
-  if (!m) {
-    console.error(`❌ Invalid hex color "${hex}". Expected #rgb or #rrggbb.`);
+  const c = hexToHslPure(hex);
+  if (!c) {
+    console.error(T.invalidHexError(hex));
     process.exit(1);
   }
-  let h = m[1];
-  if (h.length === 3) h = h.split('').map((c) => c + c).join('');
-  const r = parseInt(h.slice(0, 2), 16) / 255;
-  const g = parseInt(h.slice(2, 4), 16) / 255;
-  const b = parseInt(h.slice(4, 6), 16) / 255;
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  const l = (max + min) / 2;
-  let s = 0;
-  let hue = 0;
-  if (max !== min) {
-    const d = max - min;
-    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-    switch (max) {
-      case r:
-        hue = (g - b) / d + (g < b ? 6 : 0);
-        break;
-      case g:
-        hue = (b - r) / d + 2;
-        break;
-      default:
-        hue = (r - g) / d + 4;
-    }
-    hue *= 60;
-  }
-  return {
-    h: Math.round(hue),
-    s: Math.round(s * 100),
-    l: Math.round(l * 100),
-  };
+  return c;
 }
 
 const hslStr = (c: { h: number; s: number; l: number }, lOffset: number) =>
   `${c.h} ${c.s}% ${Math.max(0, Math.min(100, c.l + lOffset))}%`;
 
-/** HSL → #rrggbb (for manifest theme_color). */
-function hslToHex(h: number, s: number, l: number): string {
-  s /= 100;
-  l /= 100;
-  const k = (n: number) => (n + h / 30) % 12;
-  const a = s * Math.min(l, 1 - l);
-  const f = (n: number) => {
-    const v = l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
-    return Math.round(v * 255)
-      .toString(16)
-      .padStart(2, '0');
-  };
-  return `#${f(0)}${f(8)}${f(4)}`;
+/**
+ * The CURRENT theme color as hex, parsed from globals.css :root --brand via
+ * the shared covers lib (parseBrandHsl + hslToHex — the same pair
+ * rewriteManifest uses, so the manifest round-trips). Re-run default for the
+ * theme-color prompt: an enter-through keeps the site's color instead of
+ * resetting it to the first-run orange. Null when unreadable — the caller
+ * warns and falls back to the historical first-run default.
+ */
+function currentThemeHex(): string | null {
+  try {
+    const hsl = parseBrandHsl(read('src/styles/globals.css'));
+    return hsl ? hslToHex(hsl.h, hsl.s, hsl.l) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Dim a string for dry-run output (ANSI escape; no chalk dependency). */
@@ -178,15 +227,58 @@ async function ask(rl: LinePrompt, question: string, fallback?: string): Promise
   const answer = scripted
     ? takeScriptedAnswer(question)
     : (await rl.ask(question + suffix)).trim();
-  return answer || (fallback ?? '');
+  const value = answer || (fallback ?? '');
+  // Newline/control characters cannot be written into site.ts / wrangler.toml
+  // string literals without corrupting them. Interactive TTY input can't carry
+  // them (line-based), but a --answers JSON entry can — reject at the intake
+  // with the offending question named, before anything is written.
+  if (containsControlChar(value)) {
+    console.error(
+      `❌ The answer for "${question}" contains a newline/control character — not valid in generated config files. Remove it and re-run.`,
+    );
+    process.exit(1);
+  }
+  return value;
 }
 
 async function askBool(rl: LinePrompt, question: string, fallback = false): Promise<boolean> {
+  // Both branches normalize case: a scripted 'Y' must mean Yes exactly like a
+  // typed 'Y' does (the scripted branch used to trim only and read as No).
   const answer = scripted
-    ? takeScriptedAnswer(question)
+    ? takeScriptedAnswer(question).toLowerCase()
     : (await rl.ask(`${question} [${fallback ? 'Y/n' : 'y/N'}]: `)).trim().toLowerCase();
   if (!answer) return fallback;
-  return answer === 'y' || answer === 'yes';
+  // zh UI also accepts 是; the table keeps the per-language list.
+  return T.yesWords.includes(answer);
+}
+
+/**
+ * The language question — bilingual itself, asked ONLY on an interactive TTY
+ * outside --answers mode: a scripted run must not consume stdin lines that
+ * belong to the answers file (LinePrompt queues everything it sees), and a
+ * piped run has no human to ask. EOF reads as bare Enter → the fallback.
+ */
+async function askLanguage(rl: LinePrompt, fallback: CliLang): Promise<CliLang> {
+  console.log('\n🌐 界面语言 / CLI language');
+  console.log('   1) 中文 (Chinese)');
+  console.log('   2) English');
+  for (;;) {
+    const raw = (
+      await rl.ask(`选择界面语言 / Select CLI language [${fallback === 'zh' ? '1' : '2'}]: `)
+    )
+      .trim()
+      .toLowerCase();
+    if (raw === '') return fallback;
+    if (raw === '1' || raw === 'zh' || raw === 'zh-cn' || raw === '中文') return 'zh';
+    if (raw === '2' || raw === 'en') return 'en';
+    // Not retry-capped on purpose: a capped loop would silently misalign a
+    // pasted 18-line answer sheet (eaten lines shift every later answer).
+    // The loop fails visibly instead, and the rejection names the right tool
+    // for bulk input.
+    console.log(
+      '   请输入 1 或 2 / Please answer 1 or 2 (整段粘贴答案请改用 --answers <file> / pasting a full answer sheet? use --answers <file>).',
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -211,11 +303,16 @@ function rewriteNavigationTs(input: SkinInput): string {
   const src = read(filePath);
   const items = input.categories
     .map(
-      (c, i) =>
-        `  { key: '${c.key}', path: '/${c.key}', icon: '${c.icon}', isContentType: true, order: ${i + 1} }`,
+      (c) => `  { key: '${c.key}', path: '/${c.key}', icon: '${c.icon}', isContentType: true }`,
     )
     .join(',\n');
-  const newArray = `export const NAVIGATION_CONFIG: NavigationItem[] = [\n${items},\n];`;
+  // An empty selection must produce a VALID empty array — the naive
+  // `[\n${items},\n]` spelled a leading-comma holey literal that did not
+  // parse as NavigationItem[].
+  const newArray =
+    input.categories.length === 0
+      ? 'export const NAVIGATION_CONFIG: NavigationItem[] = [];'
+      : `export const NAVIGATION_CONFIG: NavigationItem[] = [\n${items},\n];`;
   const navRe = /export const NAVIGATION_CONFIG: NavigationItem\[\] = \[[\s\S]*?\];/;
   if (!navRe.test(src)) {
     console.error(`❌ Could not find NAVIGATION_CONFIG in ${filePath}. Aborting.`);
@@ -223,7 +320,25 @@ function rewriteNavigationTs(input: SkinInput): string {
   }
   // Function replacer everywhere: string-mode replace would expand `$&`-style
   // sequences from user input into the rewritten file.
-  return src.replace(navRe, () => newArray);
+  let result = src.replace(navRe, () => newArray);
+
+  // Preset-only categories (e.g. `recipes`) live in a separate array below
+  // NAVIGATION_CONFIG. Non-recipe forks must not carry them — check-config
+  // parses every `key:` in this file and would demand en.json labels for
+  // categories the fork's nav never shows. Recipe-hub keeps the array as-is
+  // (its nav includes the key). The LEGAL_CONTENT_TYPES spread below the
+  // array is structural code — no entries to strip.
+  if (!input.categories.some((c) => c.key === 'recipes')) {
+    const presetOnlyRe =
+      /export const PRESET_ONLY_CATEGORIES: NavigationItem\[\] = \[[\s\S]*?\];/;
+    if (presetOnlyRe.test(result)) {
+      result = result.replace(
+        presetOnlyRe,
+        () => 'export const PRESET_ONLY_CATEGORIES: NavigationItem[] = [];',
+      );
+    }
+  }
+  return result;
 }
 
 function rewriteGlobalsCss(input: SkinInput): string {
@@ -288,24 +403,12 @@ function rewriteRoutingTs(input: SkinInput): string {
   const src = read(filePath);
   // Escape for a single-quoted TS literal: locale keys come from user input
   // (slugify's `|| raw` fallback can pass unusual characters through).
-  const ts = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const ts = tsEscape;
   const locs = input.locales.map((l) => `'${ts(l)}'`).join(', ');
   const newArray = `export const locales = [${locs}] as const;`;
-  // Build LOCALE_LABELS with English defaults for unknown locales.
-  const KNOWN: Record<string, string> = {
-    en: 'English',
-    ja: '日本語',
-    zh: '中文',
-    ko: '한국어',
-    es: 'Español',
-    pt: 'Português',
-    ru: 'Русский',
-    fr: 'Français',
-    de: 'Deutsch',
-  };
-  const labels = input.locales
-    .map((l) => `  ${l}: '${ts(KNOWN[l] ?? l)}'`)
-    .join(',\n');
+  // Build LOCALE_LABELS with English defaults for unknown locales. Hyphen
+  // locales (zh-tw) get quoted keys — a bare `zh-tw:` parses as subtraction.
+  const labels = buildLocaleLabels(input.locales);
   const newLabels = `export const LOCALE_LABELS: Record<Locale, string> = {\n${labels},\n};`;
   const localesRe = /export const locales = \[[\s\S]*?\] as const;/;
   const labelsRe = /export const LOCALE_LABELS: Record<Locale, string> = \{[\s\S]*?\};/;
@@ -322,20 +425,20 @@ function rewriteUiTs(input: SkinInput): string {
   const filePath = 'src/i18n/ui.ts';
   const src = read(filePath);
   // Two separate edits:
-  //   (a) the contiguous block of `import <loc> from '~/locales/<loc>.json';` lines
+  //   (a) the contiguous block of `import <ident> from '~/locales/<locale>.json';` lines
   //   (b) the `const messages = { ... }` map entries
   // The `import { defaultLocale, ... } from './routing'` line sits between them
-  // and must NOT be touched.
-  const imports = input.locales
-    .map((l) => `import ${l} from '~/locales/${l}.json';`)
-    .join('\n');
-  const messagesEntries = input.locales
-    .map((l) => `  ${l}: ${l} as Record<string, unknown>,`)
-    .join('\n');
-  // (a) locale-JSON import block: one or more `import X from '~/locales/X.json';` lines.
-  const importBlockRe = /(?:import \w+ from '~\/locales\/\w+\.json';\n)+/;
+  // and must NOT be touched. Both blocks come from lib/apply-rewrites.ts:
+  // hyphen locales (zh-tw) need camelCase import bindings (zhTw) and quoted
+  // object keys, and the block regex must re-match previously-rewritten files.
+  const imports = buildUiImports(input.locales);
+  const messagesEntries = buildUiMessagesEntries(input.locales);
+  // (a) locale-JSON import block: one or more import lines.
+  const importBlockRe = UI_IMPORT_BLOCK_RE;
   // (b) messages map: from `const messages` through the closing `};`.
-  const messagesRe = /const messages: Record<Locale, Record<string, unknown>> = \{[\s\S]*?\};/;
+  // Shared constant — the contract test that scans ui.ts OUTSIDE the rewritten
+  // regions strips this exact regex, so both sides can never drift apart.
+  const messagesRe = UI_MESSAGES_BLOCK_RE;
   if (!importBlockRe.test(src) || !messagesRe.test(src)) {
     console.error(`❌ Could not rewrite locale imports in ${filePath}. Aborting.`);
     process.exit(1);
@@ -366,38 +469,86 @@ function rewriteManifest(input: SkinInput): string {
   return JSON.stringify(obj, null, 2) + '\n';
 }
 
-function clearDemoContent(categories: { key: string }[]) {
+/**
+ * Count every .mdx/.md article under src/content/wiki/ (all locales). Shown
+ * before the "Clear demo content?" question: on a re-run this number is the
+ * user's OWN article count, not the demo's — the prompt must not pretend
+ * otherwise. Full recursion via the shared walker (lib/walk.ts).
+ */
+function countWikiArticles(): number {
+  return walkFiles(path.resolve(ROOT, 'src/content/wiki'), { exts: ['.mdx', '.md'] }).length;
+}
+
+/**
+ * Clear demo articles content-aware (same rule as isDemoLocaleContent for
+ * locale JSONs): only files positively identified as demo content (authored
+ * around the demo game) are deleted; anything else under src/content/wiki/ —
+ * the forker's own articles, rewrites of demo-path files, and a previous
+ * run's scaffolds — is kept and reported. A re-run must never destroy user
+ * work (v2.25.0 made the prompt honest; this makes the behavior match it).
+ * Files come from the shared walker (full recursion + stable sort), so the
+ * kept-warning order is deterministic (lexicographic by path) across
+ * platforms — clear-demo-content.ts (the setup.yml channel) walks the same
+ * way, so both channels report identically.
+ */
+function clearDemoContent(
+  categories: { key: string }[],
+  selectedLocales: string[],
+  preset: PresetId,
+): { removed: number; kept: string[]; keptSrcs: string[] } {
   const base = path.resolve(ROOT, 'src/content/wiki');
-  if (!fs.existsSync(base)) return 0;
-  let removed = 0;
+  if (!fs.existsSync(base)) return { removed: 0, kept: [], keptSrcs: [] };
   const chosen = new Set(categories.map((c) => c.key));
-  for (const localeDir of fs.readdirSync(base)) {
-    const localePath = path.join(base, localeDir);
-    const stat = fs.statSync(localePath);
-    if (!stat.isDirectory()) continue;
-    for (const catDir of fs.readdirSync(localePath)) {
-      const catPath = path.join(localePath, catDir);
-      if (!fs.statSync(catPath).isDirectory()) continue;
-      for (const file of fs.readdirSync(catPath)) {
-        if (file.endsWith('.mdx') || file.endsWith('.md')) {
-          if (!DRY_RUN) fs.unlinkSync(path.join(catPath, file));
-          removed++;
-        }
-      }
-      // Prune category dirs that are now empty AND not chosen — a leftover
-      // empty dir is an unreachable category (template-audit flags it) and
-      // invites creating articles for a nav that doesn't link it.
-      if (!chosen.has(catDir) && !DRY_RUN && fs.readdirSync(catPath).length === 0) {
-        fs.rmdirSync(catPath);
+  const entries = walkFiles(base, { exts: ['.mdx', '.md'] }).map((p) => ({
+    rel: path.relative(base, p).split(path.sep).join('/'),
+    src: fs.readFileSync(p, 'utf8'),
+  }));
+  // Two demo layers (classifyWikiArticles): the SITE_PRESETS registry decides
+  // the coupon-hub/tutorial-hub demo articles — other presets' demos clear
+  // unconditionally, the chosen preset's demos clear only for locales this
+  // run did NOT pick (kept as starting content for the picked ones). The
+  // Anvil Quest game-wiki demos keep clearing through the historical
+  // content-marker rule.
+  const { demo, kept } = classifyWikiArticles(entries, {
+    selectedLocales,
+    preset,
+  });
+  if (!DRY_RUN) {
+    for (const file of demo) fs.unlinkSync(path.join(base, file.rel));
+    // Prune directories that are now empty AND not chosen — a leftover empty
+    // dir is an unreachable category (template-audit flags it) and invites
+    // creating articles for a nav that doesn't link it. Dirs holding kept
+    // (user) files are never empty, so they survive untouched. Deepest-first
+    // (reversed pre-order), and only BELOW locale level: locale dirs belong
+    // to the locale loop (a freshly chosen locale is created empty and must
+    // survive until its first article lands).
+    for (const dir of walkDirs(base).reverse()) {
+      const depth = path.relative(base, dir).split(path.sep).length;
+      if (depth < 2) continue;
+      if (!chosen.has(path.basename(dir)) && fs.readdirSync(dir).length === 0) {
+        fs.rmdirSync(dir);
       }
     }
   }
-  removed += clearDemoAssets();
-  return removed;
+  return {
+    removed: demo.length,
+    kept: kept.map((f) => `src/content/wiki/${f.rel}`),
+    // Raw sources of the kept articles — clearDemoAssets spares the covers
+    // these reference (preset starting content must build).
+    keptSrcs: kept.map((f) => f.src),
+  };
 }
 
-function clearDemoAssets() {
+function clearDemoAssets(keptSrcs: readonly string[] = []) {
   let removed = 0;
+  // Covers survive when a KEPT demo article references them: the chosen
+  // preset's starting content ships with covers, and clearing the cover of a
+  // kept article fails the fork's first build (Astro image() → ImageNotFound).
+  // The locale dimension falls out naturally — an unchosen locale's articles
+  // are deleted, so its covers stay unreferenced and clear. Channels below
+  // (gallery/article images/public files) have no kept-article referencing
+  // them in any preset, so they clear unconditionally as before.
+  const spareCovers = coverNamesReferenced(keptSrcs);
   // By-name everywhere, same rule as covers: public/images/articles/ is
   // where content-format.md tells fork authors to drop their own inline
   // card images — a wholesale rm -rf here would destroy that work on a
@@ -417,22 +568,24 @@ function clearDemoAssets() {
   const covers = path.resolve(ROOT, 'src/assets/covers');
   if (fs.existsSync(covers)) {
     for (const file of fs.readdirSync(covers)) {
-      if (DEMO_COVERS.includes(file)) {
+      if (DEMO_COVERS.includes(file) && !spareCovers.has(file)) {
         if (!DRY_RUN) fs.unlinkSync(path.join(covers, file));
         removed++;
       }
     }
   }
-  // Upstream's own domain-ops tokens at the public/ root (search-console
-  // verification for the demo property) — dead weight in a fork. By exact
-  // name only: a fork verifying their own property uses a different random
-  // token filename and is never touched.
+  // Demo public files, classified by content: a demo Adsterra unit is
+  // removed only while it still carries the demo unit key, so a fork that
+  // pasted its own snippets into the standard filenames (docs/ads.md)
+  // survives reruns. The demo GSC token is the one exact-name exception —
+  // a fork's own token filename can never collide.
   for (const file of DEMO_PUBLIC_FILES) {
     const p = path.resolve(ROOT, 'public', file);
-    if (fs.existsSync(p)) {
-      if (!DRY_RUN) fs.unlinkSync(p);
-      removed++;
-    }
+    if (!fs.existsSync(p)) continue;
+    const source = fs.readFileSync(p, 'utf8');
+    if (!isDemoPublicFileContent(file, source)) continue;
+    if (!DRY_RUN) fs.unlinkSync(p);
+    removed++;
   }
   return removed;
 }
@@ -440,7 +593,8 @@ function clearDemoAssets() {
 /**
  * After clearing demo content, drop one scaffold article per chosen category
  * (English) so the site builds and list pages aren't empty. The scaffold
- * passes schema validation (description ≥ 40 chars) out of the box.
+ * passes schema validation (description 40-165 chars, guarded for long
+ * category keys by buildScaffoldDescription) out of the box.
  */
 function scaffoldContent(categories: { key: string }[]): number {
   const enBase = path.resolve(ROOT, 'src/content/wiki/en');
@@ -456,13 +610,13 @@ function scaffoldContent(categories: { key: string }[]): number {
     if (!DRY_RUN) fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'getting-started.mdx');
     if (!DRY_RUN && !fs.existsSync(file)) {
-      fs.writeFileSync(
+      writeAtomic(
         file,
         `---
 title: "Getting Started with ${titleCase(key)} Guide"
-description: "A starter article for the ${key} category. Replace this scaffold with your real ${key} content — keep the description between 40 and 165 characters for SEO."
+description: "${buildScaffoldDescription(key)}"
 category: "${key}"
-date: ${new Date().toISOString().slice(0, 10)}
+date: ${todayIso()}
 tags: []
 ---
 
@@ -472,7 +626,6 @@ Replace this scaffold with your article. Remember: no H1 in the body (it is
 rendered from the frontmatter title), and start each section with a direct
 40-60 word answer for AI search engines.
 `,
-        'utf8',
       );
       created++;
     }
@@ -496,14 +649,44 @@ rendered from the frontmatter title), and start each section with a direct
  */
 const LANDING_PATHS = [
   'src/components/landing', // directory (16 components incl. docs hub/chapter/nav/comparison)
-  'src/config/landing.ts',
+  'src/config/landing.ts', // facade re-exporting the split landing modules below
+  'src/config/landing-types.ts', // LandingLocale + LandingContent types
+  'src/config/landing-shared.ts', // PROJECT_VERSION + GitHub URLs + COMMUNITY_SITES
+  'src/config/landing-en.ts', // English landing copy
+  'src/config/landing-zh.ts', // Chinese landing copy
+  'src/config/landing-templates.ts', // "wiki page templates" showcase copy (v2.32.0)
   'src/pages/landing.astro', // file — coexists with the src/pages/landing/ dir
+  'src/pages/demo.astro', // demo wiki English homepage — root / is the landing gateway in the demo
   'src/pages/landing', // directory (docs hub + chapter routes)
   'src/pages/zh/landing.astro', // file — coexists with the src/pages/zh/landing/ dir
   'src/pages/zh/landing', // directory (zh docs routes)
+  // Flagship tutorial line (v2.39+) — official-site marketing content
+  // (src/content/tutorials collection + its landing routes). The collection
+  // must NOT survive the fork: unlike docs/handbook (kept as repo docs) these
+  // are demo-identity pages. Paths may not exist yet on older trees —
+  // removeLandingPage skips missing entries, so listing them here is safe.
+  'src/pages/landing/tutorials.astro', // tutorial hub (en)
+  'src/pages/landing/tutorials', // directory ([slug] detail routes)
+  'src/pages/zh/landing/tutorials.astro', // tutorial hub (zh)
+  'src/pages/zh/landing/tutorials', // directory (zh [slug] detail routes)
+  'src/content/tutorials', // tutorial collection source (en+zh .md)
   'public/images/showcase', // directory (demo screenshots + community site screenshots — landing only)
   'public/images/wechat-qr.jpg', // maintainer's personal QR — not needed by forks
+  'public/_redirects', // 301s for renamed handbook lesson slugs — only the demo serves /landing/docs routes
 ];
+// ⚠️ NEVER add src/components/RootGateway.astro to this list (unquoted here
+// on purpose — the survive pin in tests/redirects.test.ts greps for the
+// quoted form) — src/pages/index.astro statically imports it, so build-time
+// module resolution runs even with landingLinkEnabled=false; deleting it
+// makes the fork's build fail to resolve the import. Same for the setup.yml
+// rm line. Pinned by the survive pins in tests/redirects.test.ts and the e2e
+// positive tripwire.
+//
+// ⚠️ NEVER add src/lib/landing-tutorials.ts either — deliberate SURVIVE file:
+// tests/tutorials.test.ts and tests/landing-paths.test.ts statically import
+// it, so deleting it reddens fork CI. Only the tutorials collection
+// (src/content/tutorials, listed above) and its routes are cleanup targets;
+// see the survive note in that file's L3 header.
 
 function removeLandingPage(): number {
   let removed = 0;
@@ -523,13 +706,20 @@ function removeLandingPage(): number {
   }
   // Also disable the demo header's "back to landing" link so the removal is
   // complete (the flag lives in project.ts, which survives this CLI).
+  // The flip must never be a silent no-op (audit round 21): a drifted pattern
+  // would leave fork nav pointing at the deleted /landing/ routes with no
+  // build error. Already-flipped files (re-runs) stay quiet.
   const projectPath = path.resolve(ROOT, 'src/config/project.ts');
   if (fs.existsSync(projectPath)) {
     const src = read('src/config/project.ts');
     const flipped = src.replace('landingLinkEnabled = true', 'landingLinkEnabled = false');
     if (flipped !== src) {
-      if (!DRY_RUN) fs.writeFileSync(projectPath, flipped, 'utf8');
+      if (!DRY_RUN) writeAtomic(projectPath, flipped);
       removed++;
+    } else if (!src.includes('landingLinkEnabled = false')) {
+      console.warn(
+        '⚠️ Could not flip landingLinkEnabled in src/config/project.ts — pattern drifted? Disable the landing link manually, or the header will link at the removed /landing/ routes.',
+      );
     }
   }
   return removed;
@@ -540,69 +730,148 @@ function removeLandingPage(): number {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  console.log(
-    `\n🎨 AnvilWiki apply-template CLI — base config (metadata, theme, nav, locales)${DRY_RUN ? ' [DRY RUN]' : ''}\n`,
-  );
+  loadScriptedAnswers();
+
+  // Pre-site-type --answers compatibility (site-presets.LEGACY_ANSWER_COUNT):
+  // the qSiteType question was APPENDED, so an exactly-18-entry file is still
+  // a valid pre-preset sheet — site type silently defaults to game-wiki,
+  // qSiteType consumes nothing, one stderr note says so. 19 entries answer
+  // qSiteType (validated "1"|"2"|"3", loud ❌ before any write); fewer than 18
+  // keeps the existing loud Ran-out failure; more than 19 keeps the existing
+  // leftover-answers warning at the end. The count is only meaningful BEFORE
+  // any consumption (the queue shrinks as prompts eat it), hence detection
+  // here at the top. Scripted diagnostics stay English (i18n boundary).
+  const legacySiteTypeCompat = scripted !== null && scripted.length === LEGACY_ANSWER_COUNT;
+  if (legacySiteTypeCompat) {
+    console.warn(
+      `ℹ️  ${LEGACY_ANSWER_COUNT}-answer answers file detected (pre-site-type format) — site type defaults to game-wiki. Insert the site-type answer ("1", "2" or "3") as entry ${LEGACY_ANSWER_COUNT + 1}, before the final Proceed answer, to choose it.`,
+    );
+  }
+
+  if (LANG_FLAG === 'invalid') {
+    console.error("❌ Unknown --lang value. Use 'en' or 'zh'.(--lang 语言代码只支持 en / zh)");
+    process.exit(1);
+  }
 
   const rl = createLinePrompt();
 
+  // Resolve the UI language BEFORE anything user-facing prints: --lang wins,
+  // then an interactive TTY gets the bilingual question (LANG-derived
+  // default), then English — the byte-stable default for --answers/CI runs.
+  let lang: CliLang = LANG_FLAG ?? 'en';
+  if (LANG_FLAG === undefined && !scripted && process.stdin.isTTY) {
+    lang = await askLanguage(rl, envDefaultLang());
+  }
+  T = APPLY_TEMPLATE_STRINGS[lang];
+
+  console.log(T.banner(DRY_RUN));
+
   // --- Collect inputs -----------------------------------------------------
+  // Re-run = confirm current (S12): when src/config/site.ts already carries a
+  // NON-demo identity, every text prompt defaults to the value site.ts holds
+  // right now, so an enter-through re-run rewrites the site to exactly what it
+  // already is instead of silently skinning it back to the demo. A first run
+  // (still demo, or site.ts unreadable) keeps the demo-flavored defaults.
+  const identity = fs.existsSync(path.resolve(ROOT, 'src/config/site.ts'))
+    ? parseSiteTsIdentity(read('src/config/site.ts'))
+    : null;
+  const rerunDefaults =
+    identity !== null && !isDemoSiteTsIdentity(identity) ? rerunPromptDefaults(identity) : null;
+  if (rerunDefaults !== null && identity !== null) {
+    console.log(T.rerunBanner(identity.name));
+    console.log(T.rerunNote);
+  }
+  const d = rerunDefaults;
+
   console.log('━'.repeat(60));
-  console.log('Game identity');
+  console.log(T.secIdentity);
   console.log('━'.repeat(60));
-  const gameName = await ask(rl, 'Full game name', 'Anvil Quest');
-  const shortNameDefault = gameName.split(' ').map((w) => w[0]).join('').slice(0, 4).toUpperCase() + ' Wiki';
-  const shortName = await ask(rl, 'Short name (PWA / mobile)', shortNameDefault);
-  const domain = await ask(rl, 'Domain (no protocol)', 'anvilwiki.pages.dev');
-  const tagline = await ask(rl, 'Hero tagline', `Your home for everything ${gameName}`);
+  const gameName = await ask(rl, T.qGameName, d ? d.gameName : 'Anvil Quest');
+  // Collapse whitespace runs first: split(' ') on a double-spaced name yields
+  // empty words whose w[0] is undefined — the default spelled "UNDE Wiki".
+  // (Skipped on a re-run: the current shortName is the default there.)
+  const shortNameDefault = d
+    ? d.shortName
+    : gameName
+        .trim()
+        .split(/\s+/)
+        .map((w) => w[0] ?? '')
+        .join('')
+        .slice(0, 4)
+        .toUpperCase() + ' Wiki';
+  const shortName = await ask(rl, T.qShortName, shortNameDefault);
+  const domain = await ask(rl, T.qDomain, d ? d.domain : 'anvilwiki.pages.dev');
+  const tagline = await ask(rl, T.qTagline, d ? d.tagline : `Your home for everything ${gameName}`);
   const description = await ask(
     rl,
-    'Site description (SEO, 40-165 chars)',
-    `Complete ${gameName} wiki with guides, codes, tier lists, and tips. Every page carries a last-verified date.`,
+    T.qDescription,
+    d ? d.description : `Complete ${gameName} wiki with guides, codes, tier lists, and tips. Every page carries a last-verified date.`,
   );
   const legalNotice = await ask(
     rl,
-    'Legal / copyright notice',
-    `${gameName} Wiki is a fan-made community site. Not affiliated with or endorsed by the game developer.`,
+    T.qLegalNotice,
+    d ? d.legalNotice : `${gameName} Wiki is a fan-made community site. Not affiliated with or endorsed by the game developer.`,
   );
-  const officialUrl = await ask(rl, 'Official game URL', 'https://example.com');
+  const officialUrl = await ask(rl, T.qOfficialUrl, d ? d.officialUrl : 'https://example.com');
 
   console.log('\n' + '━'.repeat(60));
-  console.log('Theme color');
+  console.log(T.secTheme);
   console.log('━'.repeat(60));
-  const themeHex = await ask(rl, 'Theme color (#rrggbb)', '#f97316');
+  // Re-run = keep the CURRENT color as the default (the other 11 identity
+  // prompts do the same via rerunPromptDefaults); a first run keeps the
+  // historical demo orange.
+  let themeDefault = '#f97316';
+  if (rerunDefaults !== null) {
+    const current = currentThemeHex();
+    if (current !== null) {
+      themeDefault = current;
+    } else {
+      console.warn(T.themeUnreadableWarn);
+    }
+  }
+  const themeHex = await ask(rl, T.qThemeColor, themeDefault);
   const preview = hexToHsl(themeHex);
   console.log(`   → ${themeHex} = HSL(${preview.h}, ${preview.s}%, ${preview.l}%)`);
 
   console.log('\n' + '━'.repeat(60));
-  console.log('Game metadata');
+  console.log(T.secMetadata);
   console.log('━'.repeat(60));
-  const platform = await ask(rl, 'Platform', 'Roblox');
-  const developer = await ask(rl, 'Developer / studio', 'Forge Studios');
-  const genre = await ask(rl, 'Genre', 'Fantasy RPG');
-  const releaseDate = await ask(rl, 'Release date (ISO, optional)', '');
+  const platform = await ask(rl, T.qPlatform, d ? d.platform : 'Roblox');
+  const developer = await ask(rl, T.qDeveloper, d ? d.developer : 'Forge Studios');
+  const genre = await ask(rl, T.qGenre, d ? d.genre : 'Fantasy RPG');
+  const releaseDate = await ask(rl, T.qReleaseDate, d ? d.releaseDate : '');
 
   console.log('\n' + '━'.repeat(60));
-  console.log('Locales (comma-separated, first = default)');
+  console.log(T.secLocales);
   console.log('━'.repeat(60));
-  const localesInput = await ask(rl, 'Locales', 'en');
+  const localesInput = await ask(rl, T.qLocales, 'en');
   const locales = localesInput
     .split(',')
     .map((l) => l.trim())
     .filter(Boolean)
     .map((l) => slugify(l) || l);
   if (locales.length === 0 || !locales.includes('en')) {
-    console.warn('⚠️ "en" must be present (default locale). Adding it.');
+    console.warn(T.localesEnAddedWarn);
     locales.unshift('en');
   }
   // Dedupe.
   const uniqueLocales = Array.from(new Set(locales));
+  // Hyphen locales (zh-tw, pt-br) are fully supported — but only well-formed
+  // lowercase codes can be safely injected into the generated routing.ts/ui.ts
+  // (see localeKey/localeIdent in lib/apply-rewrites.ts). Fail LOUDLY before
+  // any prompt completes or file is touched, in both interactive and
+  // --answers modes (the repo's established pattern for bad input).
+  const badLocales = uniqueLocales.filter((l) => !isLocaleCode(l));
+  if (badLocales.length > 0) {
+    console.error(T.badLocalesError(badLocales.map((l) => JSON.stringify(l)).join(', ')));
+    process.exit(1);
+  }
 
   console.log('\n' + '━'.repeat(60));
-  console.log('Content categories (comma-separated keys, lowercase)');
+  console.log(T.secCategories);
   console.log('━'.repeat(60));
-  console.log('   Common: bosses, guides, items, codes, tier-list, characters');
-  const catsInput = await ask(rl, 'Categories', '');
+  console.log(T.hintCommonCategories);
+  const catsInput = await ask(rl, T.qCategories, '');
   const catKeys = catsInput
     .split(',')
     .map((c) => slugify(c.trim()))
@@ -613,6 +882,7 @@ async function main() {
     guides: 'lucide:book-open',
     items: 'lucide:package',
     codes: 'lucide:gift',
+    recipes: 'lucide:cake',
     'tier-list': 'lucide:bar-chart-3',
     characters: 'lucide:users',
     weapons: 'lucide:sword',
@@ -624,37 +894,76 @@ async function main() {
     icon: ICON_DEFAULTS[key] ?? 'lucide:folder',
   }));
   if (categories.length === 0) {
-    console.warn('⚠️ No categories provided. navigation.ts will be empty — fill it manually.');
+    console.warn(T.noCategoriesWarn);
   }
 
   let clearContent = false;
   if (!KEEP_CONTENT) {
     console.log('\n' + '━'.repeat(60));
-    console.log('⚠️  CONTENT LAYER');
+    console.log(T.secContentLayer);
     console.log('━'.repeat(60));
-    console.log('   This will DELETE all demo MDX files under src/content/wiki/*/.');
-    console.log('   Directory structure is preserved for you to drop in new content.');
-    clearContent = await askBool(rl, 'Clear demo content?', false);
+    const articleCount = countWikiArticles();
+    console.log(T.contentLayerCount(articleCount));
+    console.log(T.contentLayerAware1);
+    console.log(T.contentLayerAware2);
+    console.log(T.contentLayerAware3);
+    clearContent = await askBool(rl, T.qClearContent, false);
   }
 
   console.log('\n' + '━'.repeat(60));
-  console.log('🏠  Homepage preset');
+  console.log(T.secHomePreset);
   console.log('━'.repeat(60));
-  console.log('   1) codes     — hero "All Codes", badge-list codes module (codes-driven sites)');
-  console.log('   2) guides    — hero wiki-style, steps module (guide-driven sites)');
-  console.log('   3) keep      — keep the demo homepage JSON as a starting point');
-  const presetAnswer = (await ask(rl, 'Preset [1/2/3]', '1')).trim();
+  console.log(T.presetMenu);
+  const presetAnswer = (await ask(rl, T.qPreset, '1')).trim();
   const homePreset: 'codes' | 'guides' | 'keep' =
     presetAnswer === '2' ? 'guides' : presetAnswer === '3' ? 'keep' : 'codes';
 
   let clearLanding = false;
   if (!KEEP_LANDING) {
     console.log('\n' + '━'.repeat(60));
-    console.log('🌐  PROJECT LANDING PAGE');
+    console.log(T.secLanding);
     console.log('━'.repeat(60));
-    console.log('   /landing is a marketing page for the AnvilWiki project itself.');
-    console.log('   Your game wiki does not need it. Removing it keeps your repo clean.');
-    clearLanding = await askBool(rl, 'Remove the project landing page (/landing)?', true);
+    console.log(T.landingInfo1);
+    console.log(T.landingInfo2);
+    clearLanding = await askBool(rl, T.qRemoveLanding, true);
+  }
+
+  // --- Site type (qSiteType, appended) ------------------------------------
+  // Prompt #18 / answer index 17 (after qRemoveLanding, before qProceed):
+  // appended last-but-one so the original 18-answer positional order never
+  // moved. An 18-entry --answers file takes the legacy path above and never
+  // consumes an answer here.
+  console.log('\n' + T.siteTypeMenu);
+  console.log(T.siteTypeNote);
+  let siteType: PresetId;
+  if (legacySiteTypeCompat) {
+    siteType = 'game-wiki';
+  } else {
+    const siteTypeAnswer = await ask(rl, T.qSiteType, '1');
+    const resolved = siteTypeFromAnswer(siteTypeAnswer);
+    if (resolved === null) {
+      console.error(T.siteTypeError(siteTypeAnswer));
+      process.exit(1);
+    }
+    siteType = resolved;
+  }
+  // Category narrowing is a POST-check by construction: qCategories is asked
+  // at index 13, long before qSiteType at index 17, so the choice cannot be
+  // narrowed at question time without shifting the answer order (a breaking
+  // change the preset contract forbids). Instead the chosen set is validated
+  // against the preset right after the site-type answer — LOUD exit before
+  // ANY file write, on the same path for interactive and --answers runs.
+  const presetCategories = SITE_PRESETS[siteType].categories;
+  const invalidCategories = categories.filter((c) => !presetCategories.includes(c.key));
+  if (invalidCategories.length > 0) {
+    console.error(
+      T.siteCategoryMismatchError(
+        siteType,
+        presetCategories.join(', '),
+        invalidCategories.map((c) => c.key).join(', '),
+      ),
+    );
+    process.exit(1);
   }
 
   // --- Summarize planned changes -----------------------------------------
@@ -676,34 +985,37 @@ async function main() {
     clearContent,
     clearLanding,
     homePreset,
+    siteType,
   };
 
   console.log('\n' + '━'.repeat(60));
-  console.log(`📋 Planned changes${DRY_RUN ? ' (DRY RUN — nothing will be written)' : ''}`);
+  console.log(T.secPlanned(DRY_RUN));
   console.log('━'.repeat(60));
-  console.log(`   Game:        ${gameName}`);
-  console.log(`   Short name:  ${shortName}`);
-  console.log(`   Domain:      ${domain}`);
-  console.log(`   Theme:       ${themeHex} → HSL(${preview.h}, ${preview.s}%, ${preview.l}%)`);
-  console.log(`   Locales:     ${uniqueLocales.join(', ')}`);
-  console.log(`   Categories:  ${categories.map((c) => c.key).join(', ') || '(none)'}`);
-  console.log(`   Clear demo:  ${clearContent ? 'YES' : 'no'}`);
-  console.log(`   Remove /landing: ${skinInput.clearLanding ? 'YES' : 'no'}`);
-  console.log('   Files to write:');
+  console.log(`${T.plannedGame}${gameName}`);
+  console.log(`${T.plannedShort}${shortName}`);
+  console.log(`${T.plannedDomain}${domain}`);
+  console.log(`${T.plannedTheme}${themeHex} → HSL(${preview.h}, ${preview.s}%, ${preview.l}%)`);
+  console.log(`${T.plannedLocales}${uniqueLocales.join(', ')}`);
+  console.log(`${T.plannedCategories}${categories.map((c) => c.key).join(', ') || T.plannedNone}`);
+  console.log(`${T.plannedSiteType}${siteType}`);
+  console.log(`${T.plannedClear}${clearContent ? T.plannedYes : T.plannedNo}`);
+  console.log(`${T.plannedLanding}${skinInput.clearLanding ? T.plannedYes : T.plannedNo}`);
+  console.log(T.plannedFilesHeader);
   console.log('     - src/config/site.ts');
   console.log('     - src/config/navigation.ts');
-  console.log('     - src/styles/globals.css (4 theme lines only)');
+  console.log(T.plannedGlobalsNote);
   console.log('     - src/i18n/routing.ts');
   console.log('     - src/i18n/ui.ts');
   console.log(`     - src/locales/{${uniqueLocales.join(',')}}.json`);
   console.log('     - public/manifest.json');
-  console.log('     - wrangler.toml ([vars] reset to your domain, demo Giscus cleared)');
+  console.log(T.plannedWranglerNote);
+  console.log(T.plannedIndexNowNote(INDEXNOW_KEY_PATH));
 
   if (!DRY_RUN) {
-    const proceed = await askBool(rl, '\nProceed with these changes?', false);
+    const proceed = await askBool(rl, T.qProceed, false);
     rl.close();
     if (!proceed) {
-      console.log('\n🚫 Aborted. No files were changed.');
+      console.log(T.aborted);
       process.exit(0);
     }
   } else {
@@ -711,7 +1023,7 @@ async function main() {
   }
 
   // --- Apply -------------------------------------------------------------
-  console.log('\n🔧 Applying changes…');
+  console.log(T.applying);
 
   write('src/config/site.ts', rewriteSiteTs(skinInput));
   console.log('   ✅ src/config/site.ts');
@@ -728,12 +1040,38 @@ async function main() {
   write('src/i18n/ui.ts', rewriteUiTs(skinInput));
   console.log('   ✅ src/i18n/ui.ts');
 
+  // Copyright year comes from the shared local-date helper — the pure rewrite
+  // layer takes it as a parameter (no hidden wall-clock reads at night-run hours).
+  const copyrightYear = Number(todayIso().slice(0, 4));
+  // The DEFAULT locale ('en' — routing.ts's defaultLocale, which this CLI
+  // never rewrites) is rewritten FIRST: a brand-new locale file starts from
+  // en's REWRITTEN OUTPUT (the user's identity), never the demo en.json still
+  // on disk — cloning the disk file would leak the demo identity into the
+  // new locale. Without the clone the fresh file shipped a ~76-key-shorter
+  // skeleton (no $schema / search.* / shared.*) and turned the fork's first
+  // `check-i18n --strict-ui` run red. Computed up front rather than "first
+  // loop iteration" because check-i18n diffs against defaultLocale, not
+  // locales[0] — a "ja,en" answer would otherwise clone from ja.
+  const enPath = 'src/locales/en.json';
+  const enOutput = rewriteLocaleJson(
+    skinInput,
+    'en',
+    copyrightYear,
+    fs.existsSync(path.resolve(ROOT, enPath)) ? read(enPath) : undefined,
+  );
   for (const locale of uniqueLocales) {
     const localePath = `src/locales/${locale}.json`;
-    const existing = fs.existsSync(path.resolve(ROOT, localePath))
-      ? read(localePath)
-      : undefined;
-    write(localePath, rewriteLocaleJson(skinInput, locale, existing));
+    if (locale === 'en') {
+      write(localePath, enOutput);
+    } else {
+      const existing = fs.existsSync(path.resolve(ROOT, localePath))
+        ? read(localePath)
+        : undefined;
+      write(
+        localePath,
+        rewriteLocaleJson(skinInput, locale, copyrightYear, existing, enOutput),
+      );
+    }
     if (!DRY_RUN) {
       // Ensure content dir exists for this locale.
       fs.mkdirSync(path.resolve(ROOT, 'src/content/wiki', locale), { recursive: true });
@@ -760,17 +1098,17 @@ async function main() {
         isDemoLocaleContent(read(path.join('src/locales', file)))
       ) {
         fs.unlinkSync(path.resolve(ROOT, 'src/locales', file));
-        console.log(`   🗑️  Removed src/locales/${file} (locale not chosen — still demo translation leftover)`);
+        console.log(T.orphanRemoved(file));
       } else {
         orphanLocales.push(file);
       }
     }
     if (orphanLocales.length > 0) {
-      console.warn(`\n   ⚠️  Kept ${orphanLocales.length} locale file(s) not in your chosen locales (${uniqueLocales.join(', ')}) — NOT deleted:`);
+      console.warn(T.orphanKeptWarn(orphanLocales.length, uniqueLocales.join(', ')));
       for (const f of orphanLocales) console.warn(`      src/locales/${f}`);
-      console.warn('      These were kept because they are either not demo files, or demo-named files you');
-      console.warn('      already rewrote for your own game — either way they may hold translation work.');
-      console.warn('      Delete them yourself if they are leftovers — until then `pnpm check-config` stays red.');
+      console.warn(T.orphanKeptWhy1);
+      console.warn(T.orphanKeptWhy2);
+      console.warn(T.orphanKeptWhy3);
     }
   }
 
@@ -782,58 +1120,85 @@ async function main() {
     : null;
   if (wrangler !== null) {
     write('wrangler.toml', wrangler);
-    console.log('   ✅ wrangler.toml ([vars] reset — demo Giscus config cleared)');
+    console.log(T.wranglerDone);
+  }
+
+  if (DRY_RUN) {
+    console.log(
+      fs.existsSync(path.resolve(ROOT, INDEXNOW_KEY_PATH))
+        ? T.indexNowDryKeep(INDEXNOW_KEY_PATH)
+        : T.indexNowDryGen(INDEXNOW_KEY_PATH),
+    );
+  } else {
+    const indexNow = ensureIndexNowKey(ROOT);
+    console.log(
+      indexNow.created
+        ? T.indexNowCreated(INDEXNOW_KEY_PATH)
+        : T.indexNowReused(INDEXNOW_KEY_PATH),
+    );
   }
 
   // Reset the demo author registry so fork sites don't inherit demo authors.
+  // The regex lives in lib/apply-rewrites.ts (stripDemoAuthors) so the
+  // contract test can pin it against the real file and against setup.yml's
+  // inline python copy.
   const authorsPath = 'src/config/authors.ts';
   if (fs.existsSync(path.resolve(ROOT, authorsPath))) {
     const src = read(authorsPath);
-    const cleaned = src.replace(/\n\s*\/\/ DEMO .*?\n\s*'[^']+'.*?\{[^}]*\},\n/, '\n');
+    const { cleaned, changed } = stripDemoAuthors(src);
     // Only claim success when the demo block actually matched — an upstream
-    // authors.ts format change must not print a false ✅.
-    if (cleaned !== src) {
+    // authors.ts format change must not print a false ✅, and a silent no-op
+    // (already removed on a previous run, or the format drifted) must not
+    // pass unnoticed either.
+    if (changed) {
       write(authorsPath, cleaned);
-      console.log('   ✅ src/config/authors.ts (demo author removed)');
+      console.log(T.authorsDone);
+    } else {
+      console.warn(T.authorsDriftWarn);
     }
   }
 
   if (clearContent) {
-    const n = clearDemoContent(categories);
-    console.log(`   🗑️  Removed ${n} demo MDX file${n === 1 ? '' : 's'} under src/content/wiki/`);
+    const { removed, kept, keptSrcs } = clearDemoContent(categories, uniqueLocales, skinInput.siteType);
+    const assets = clearDemoAssets(keptSrcs);
+    console.log(T.clearedArticles(removed, DRY_RUN));
+    console.log(T.clearedAssets(assets, DRY_RUN));
+    if (kept.length > 0) {
+      console.warn(T.keptFilesWarn(kept.length, DEMO_GAME_NAMES.join(', ')));
+      for (const rel of kept) console.warn(`      ${rel}`);
+    }
     if (categories.length > 0) {
       const s = scaffoldContent(categories);
-      console.log(`   📄 Created ${s} scaffold article${s === 1 ? '' : 's'} (one per category, en/)`);
+      console.log(T.scaffoldCreated(s));
     }
   }
 
   if (skinInput.clearLanding) {
     const n = removeLandingPage();
     if (n > 0) {
-      console.log(`   🗑️  Removed ${n} project landing page file${n === 1 ? '' : 's'} (src/components/landing/, src/config/landing.ts, src/pages/landing* incl. the /landing/docs center, public/images/showcase/ + wechat-qr.jpg; docs/handbook markdown stays as repo docs)`);
+      console.log(T.landingRemoved(n));
     }
   }
 
   // --- Next steps --------------------------------------------------------
   console.log('\n' + '━'.repeat(60));
-  console.log('✅ Base config complete.');
+  console.log(T.secComplete);
   console.log('━'.repeat(60));
-  console.log('\n📌 Remaining tasks (see docs/apply-template.md):');
-  console.log('   • Replace the icon set — your site still shows the demo anvil icons.');
-  console.log('           Generate a full set from one image at https://favicon.io/favicon-converter/,');
-  console.log('           then drag the files into public/ overwriting: favicon.ico, favicon.svg,');
-  console.log('           favicon-16x16.png, favicon-32x32.png, apple-touch-icon.png,');
-  console.log('           android-chrome-192x192.png, android-chrome-512x512.png.');
-  console.log('           Same for the homepage hero image: public/images/hero.webp / hero.svg.');
-  console.log('           (CLI cannot generate binary assets — see the learning manual, chapter 3, step 5.)');
-  console.log('   • Fill homepage modules in src/locales/<locale>.json');
-  console.log('           (home.hero / start / explore / faq / updates).');
-  console.log('   • Add article MDX under src/content/wiki/<locale>/<category>/.');
-  console.log('           Then fill nav.<key> + overview.<key> in locale JSONs.');
-  console.log('   • Translate non-English locale JSONs + copy MDX bodies.');
-  console.log('   • After deploy, run `pnpm check-sitemap` to verify all URLs.');
-  console.log('\n   Then: pnpm dev    (preview)');
-  console.log('         pnpm build  (verify production build)\n');
+  console.log(`\n${T.nextStepsHeader}`);
+  console.log(T.nextIcons1);
+  console.log(T.nextIcons2);
+  console.log(T.nextIcons3);
+  console.log(T.nextIcons4);
+  console.log(T.nextIcons5);
+  console.log(T.nextIcons6);
+  console.log(T.nextIcons7);
+  console.log(T.nextHome);
+  console.log(T.nextHomeDetail);
+  console.log(T.nextArticles);
+  console.log(T.nextArticlesDetail);
+  console.log(T.nextTranslate);
+  console.log(T.nextSitemap);
+  console.log(T.nextCommands);
 
   warnOnLeftoverAnswers();
 }

@@ -55,6 +55,20 @@ interface Props {
    * the site.name is the demo game, not the project itself).
    */
   titleSuffix?: string;
+  /**
+   * Full override of the consent-banner strings + privacy link. The marketing
+   * landing passes this for `zh`: landing-only htmlLangs have no wiki locale
+   * JSON (labels would fall back to English) and no localized legal page
+   * (the derived /zh/privacy-policy/ would 404).
+   */
+  consent?: {
+    title: string;
+    text: string;
+    accept: string;
+    decline: string;
+    privacyLabel: string;
+    privacyHref: string;
+  };
 }
 
 const {
@@ -72,6 +86,7 @@ const {
   articlePublished,
   articleModified,
   contentLocale,
+  consent,
 } = Astro.props;
 
 // Language of the main content (falls back to the UI locale).
@@ -110,22 +125,32 @@ const xDefaultHref = defaultAlt
 // Optional analytics / verification / ads (env-var gated — empty = not injected).
 const gaId = import.meta.env.PUBLIC_GA_ID as string | undefined;
 const cfBeaconToken = import.meta.env.PUBLIC_CF_BEACON_TOKEN as string | undefined;
+const vibecafeProductId = import.meta.env.PUBLIC_VIBECAFE_PRODUCT_ID as string | undefined;
+const vibecafeAuthKey = import.meta.env.PUBLIC_VIBECAFE_AUTH_KEY as string | undefined;
 const gscVerification = import.meta.env.PUBLIC_GSC_VERIFICATION as string | undefined;
 const adsenseClient = import.meta.env.PUBLIC_ADSENSE_CLIENT as string | undefined;
 
-// Consent banner labels (locale JSON `shared.*`; hardcoded fallbacks for a
-// locale whose JSON hasn't been translated yet).
-const sharedStrings = getUi(locale).shared as unknown as Record<string, any>;
-const consentLabels = {
-  title: sharedStrings.consentTitle ?? 'Cookies',
-  text: sharedStrings.consentText ?? 'We use cookies for analytics and ads.',
-  accept: sharedStrings.accept ?? 'Accept',
-  decline: sharedStrings.decline ?? 'Decline',
-};
+// Consent banner labels: wiki locales derive them from the locale JSON
+// (hardcoded English fallbacks for a locale whose JSON hasn't been translated
+// yet); landing-only htmlLangs (zh) pass a full override via LandingLayout.
+const sharedStrings = getUi(locale).shared;
+const consentLabels = consent
+  ? { title: consent.title, text: consent.text, accept: consent.accept, decline: consent.decline }
+  : {
+      title: sharedStrings.consentTitle ?? 'Cookies',
+      text: sharedStrings.consentText ?? 'We use cookies for analytics and ads.',
+      accept: sharedStrings.accept ?? 'Accept',
+      decline: sharedStrings.decline ?? 'Decline',
+    };
 // Consent banner links to the localized privacy policy (informed consent).
-const footerStrings = (getUi(locale).footer ?? {}) as unknown as Record<string, string>;
-const privacyHref = locale === defaultLocale ? '/privacy-policy/' : `/${locale}/privacy-policy/`;
-const privacyLabel = footerStrings.privacyPolicy ?? 'Privacy Policy';
+// The link must point at a page that EXISTS — landing-only htmlLangs like zh
+// have no legal page, so clamp the fallback to a real wiki locale.
+const consentLocale = (locales as readonly string[]).includes(locale) ? locale : defaultLocale;
+const footerStrings = getUi(locale).footer;
+const privacyHref =
+  consent?.privacyHref ??
+  (consentLocale === defaultLocale ? '/privacy-policy/' : `/${consentLocale}/privacy-policy/`);
+const privacyLabel = consent?.privacyLabel ?? footerStrings.privacyPolicy ?? 'Privacy Policy';
 ---
 
 <!doctype html>
@@ -264,6 +289,22 @@ const privacyLabel = footerStrings.privacyPolicy ?? 'Privacy Policy';
       ></script>
     )}
 
+    {/*
+      VibeCafé product telemetry (optional) — env-gated like the CF beacon
+      above: both PUBLIC_VIBECAFE_* values set, or nothing injected. The demo
+      site's own ids live in wrangler.toml [vars]; forks stay clean unless
+      they opt in.
+    */}
+    {vibecafeProductId && vibecafeAuthKey && (
+      <script
+        is:inline
+        defer
+        src="https://vibecafe.ai/telemetry/v1.js"
+        data-vc-product-id={vibecafeProductId}
+        data-vc-auth-key={vibecafeAuthKey}
+      ></script>
+    )}
+
     {/* JSON-LD: Organization (global) + any page-specific */}
     <JsonLd data={orgJsonLd} />
     {jsonLd.map((d) => <JsonLd data={d} />)}
@@ -274,7 +315,7 @@ const privacyLabel = footerStrings.privacyPolicy ?? 'Privacy Policy';
         let stored = null;
         try {
           stored = localStorage.getItem('theme');
-        } catch {
+        } catch (e) {
           /* storage unavailable */
         }
         const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
